@@ -10,11 +10,14 @@ export interface Batch {
 export interface UserSession {
   sessionId: string;
   userId: string;
-  mobile: string;
-  email?: string;
+  loginId: string;
+  mobile?: string;
   firstName?: string;
-  token?: string;
   syncedAt?: string;
+}
+
+export interface AuthStatusResponse {
+  connectedTo: string;
 }
 
 export type MaterialType = 'FOLDER' | 'VIDEO' | 'PDF' | 'NOTES' | 'TEST' | string;
@@ -68,6 +71,7 @@ export interface VideoDetails {
   decoded_video_link?: string;
   file_link?: string;
   player_url?: string;
+  stream_type?: 'hls' | 'mp4' | 'youtube';
   qualities?: VideoQuality[];
   decoded_pdf_link?: string | null;
   source?: string;

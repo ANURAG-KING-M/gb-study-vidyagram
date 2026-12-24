@@ -35,6 +35,7 @@ interface VideoPlayerModalProps {
   onPrevVideo?: () => void;
   hasNext?: boolean;
   hasPrev?: boolean;
+  onSessionExpired?: (reason?: string) => void;
 }
 
 function extractYoutubeIdClient(raw?: string): string | null {
@@ -62,7 +63,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   onNextVideo,
   onPrevVideo,
   hasNext = false,
-  hasPrev = false
+  hasPrev = false,
+  onSessionExpired
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -111,15 +113,25 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           video_id: String(videoId)
         });
         if (userId) q.set('user_id', userId);
+        if (sessionId) q.set('session_id', sessionId);
         const headers: Record<string, string> = {};
         if (sessionId) headers['X-Session-Id'] = sessionId;
 
         const res = await fetch(`/api/video_details?${q.toString()}`, { headers, cache: 'no-store' });
         const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          throw new Error(data?.error || data?.msg || 'Failed to load lecture details from server');
-        }
         if (isCancelled) return;
+        if (res.status === 401 || data?.sessionExpired) {
+          onSessionExpired?.(data?.error || data?.msg || 'Session has been terminated. Please login again.');
+          return;
+        }
+        if (!res.ok) {
+          const fallbackMsg =
+            res.status === 503
+              ? 'Vidyagram server returned 503 (Service Temporarily Unavailable). Please wait a moment and try again.'
+              : 'Failed to load lecture details from server';
+          setError(data?.error || data?.msg || fallbackMsg);
+          return;
+        }
 
         if (data && (data.success || data.video_id || data.decoded_video_link || data.file_link)) {
           setVideoData(data);
@@ -131,12 +143,12 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             '';
           setSelectedQualityUrl(defaultUrl);
         } else {
-          throw new Error(data.error || 'Video stream could not be loaded');
+          setError(data?.error || 'Video stream could not be loaded');
         }
       } catch (err: unknown) {
         if (isCancelled) return;
         const e = err as Error;
-        console.error('Video error:', e);
+        console.warn('Video load warning:', e?.message || e);
         setError(e.message || 'Failed to play this lecture');
       } finally {
         if (!isCancelled) setLoading(false);
@@ -152,7 +164,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         hlsRef.current = null;
       }
     };
-  }, [courseId, videoId, userId, sessionId, retryNonce]);
+  }, [courseId, videoId, userId, sessionId, retryNonce, onSessionExpired]);
 
   const ytVideoId =
     extractYoutubeIdClient(selectedQualityUrl) ||
@@ -165,6 +177,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     const video = videoRef.current;
     if (!video || !selectedQualityUrl) return;
 
+    let isDisposed = false;
     if (hlsRef.current) {
       hlsRef.current.destroy();
       hlsRef.current = null;
@@ -174,37 +187,58 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       selectedQualityUrl.startsWith('/video?') ||
       selectedQualityUrl.startsWith('/api/video_proxy?');
     const isHls =
+      videoData?.stream_type === 'hls' ||
       alreadyProxied ||
       /\.m3u8(\?|#|$)/i.test(selectedQualityUrl) ||
       selectedQualityUrl.includes('hlsproxy.php');
+    const sessionParam = sessionId ? `session_id=${encodeURIComponent(sessionId)}&` : '';
     const streamSrc = alreadyProxied
       ? selectedQualityUrl
-      : isHls
-      ? `/video?url=${encodeURIComponent(selectedQualityUrl)}`
-      : selectedQualityUrl;
+      : `/video?${sessionParam}url=${encodeURIComponent(selectedQualityUrl)}`;
 
     let networkRetries = 0;
+    let tokenRefreshes = 0;
 
-    if (Hls.isSupported() && isHls) {
+    const attachHlsStream = (src: string, resumeAtSec = 0) => {
+      if (isDisposed) return;
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
+      }
+
       const hls = new Hls({
         enableWorker: true,
         lowLatencyMode: false,
         backBufferLength: 60,
-        maxBufferSize: 30 * 1000 * 1000,
-        maxBufferLength: 30
+        maxBufferSize: 60 * 1000 * 1000,
+        maxBufferLength: 60,
+        manifestLoadingTimeOut: 20000,
+        manifestLoadingMaxRetry: 6,
+        manifestLoadingRetryDelay: 1500,
+        levelLoadingMaxRetry: 10,
+        levelLoadingRetryDelay: 1500,
+        fragLoadingTimeOut: 20000,
+        fragLoadingMaxRetry: 6,
+        fragLoadingRetryDelay: 1000
       });
       hlsRef.current = hls;
 
-      hls.loadSource(streamSrc);
+      hls.loadSource(src);
       hls.attachMedia(video);
 
       hls.on(Hls.Events.MANIFEST_PARSED, (_event, parsedData) => {
+        if (isDisposed) return;
         const levels = (parsedData?.levels || []).map((lvl, idx) => ({
           index: idx,
           label: lvl.height ? `${lvl.height}p` : `Level ${idx + 1}`
         }));
         setHlsLevels(levels);
         setSelectedHlsLevel(-1);
+        if (resumeAtSec > 0) {
+          try {
+            video.currentTime = resumeAtSec;
+          } catch {}
+        }
         video
           .play()
           .then(() => setIsPlaying(true))
@@ -213,17 +247,70 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           });
       });
 
-      hls.on(Hls.Events.ERROR, (_event, data) => {
+      hls.on(Hls.Events.ERROR, async (_event, data) => {
+        if (isDisposed) return;
+        const httpCode = data?.response?.code;
+
+        // Refresh signed stream URL on 403 (expired token) before failing
+        if (httpCode === 403 && tokenRefreshes < 2) {
+          tokenRefreshes += 1;
+          try {
+            const resumeTime = video.currentTime || 0;
+            const q = new URLSearchParams({
+              course_id: String(courseId),
+              video_id: String(videoId),
+              force: '1'
+            });
+            if (userId) q.set('user_id', userId);
+            if (sessionId) q.set('session_id', sessionId);
+            const headers: Record<string, string> = {};
+            if (sessionId) headers['X-Session-Id'] = sessionId;
+            const refreshRes = await fetch(`/api/video_details?${q.toString()}`, {
+              headers,
+              cache: 'no-store'
+            });
+            const refreshed = await refreshRes.json().catch(() => null);
+            if (refreshRes.status === 401 || refreshed?.sessionExpired) {
+              if (!isDisposed) {
+                hls.destroy();
+                onSessionExpired?.(refreshed?.error || refreshed?.msg || 'Session has been terminated. Please login again.');
+              }
+              return;
+            }
+            const nextUrl =
+              refreshed?.qualities?.[0]?.url ||
+              refreshed?.decoded_video_link ||
+              refreshed?.file_link ||
+              '';
+            if (refreshRes.ok && nextUrl && !isDisposed) {
+              const nextSrc = `/video?${sessionParam}url=${encodeURIComponent(nextUrl)}`;
+              attachHlsStream(nextSrc, resumeTime);
+              return;
+            }
+          } catch {}
+        }
+
         if (data.fatal) {
           switch (data.type) {
             case Hls.ErrorTypes.NETWORK_ERROR:
-              if (networkRetries < 2) {
+              if (httpCode === 401) {
+                hls.destroy();
+                onSessionExpired?.('Your Vidyagram session was terminated or expired. Please sign in again.');
+                return;
+              }
+              if (httpCode !== 503 && httpCode !== 403 && networkRetries < 2) {
                 networkRetries += 1;
                 hls.startLoad();
               } else {
                 hls.destroy();
                 if (videoData?.player_url) {
                   setPlayerMode('iframe');
+                } else if (httpCode === 503) {
+                  setError('The lecture video server is temporarily busy or unavailable (503). Please wait a moment and try again.');
+                } else if (httpCode === 403) {
+                  setError('Access denied by video server (403). Please try refreshing or signing in again.');
+                } else if (httpCode) {
+                  setError(`Video stream returned HTTP ${httpCode}. Please retry or open class notes.`);
                 } else {
                   setError('Network error while streaming this lecture. Please try again.');
                 }
@@ -237,12 +324,16 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               if (videoData?.player_url) {
                 setPlayerMode('iframe');
               } else {
-                setError('Failed to play native stream. Please try alternative player.');
+                setError('Failed to play stream. Please retry.');
               }
               break;
           }
         }
       });
+    };
+
+    if (Hls.isSupported() && isHls) {
+      attachHlsStream(streamSrc, 0);
     } else if (video.canPlayType('application/vnd.apple.mpegurl') || !isHls) {
       video.src = streamSrc;
       video
@@ -250,7 +341,15 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         .then(() => setIsPlaying(true))
         .catch(() => setIsPlaying(false));
     }
-  }, [selectedQualityUrl, playerMode, ytVideoId, videoData?.player_url]);
+
+    return () => {
+      isDisposed = true;
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
+      }
+    };
+  }, [selectedQualityUrl, playerMode, ytVideoId, videoData?.player_url, videoData?.stream_type, sessionId, courseId, videoId, userId, onSessionExpired]);
 
   useEffect(() => {
     if (videoRef.current) {

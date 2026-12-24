@@ -21,6 +21,7 @@ interface PdfViewerModalProps {
   pdfTitle: string;
   sessionId?: string;
   onClose: () => void;
+  onSessionExpired?: (reason?: string) => void;
 }
 
 // Declare pdfjsLib on window
@@ -34,7 +35,8 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
   pdfUrl,
   pdfTitle,
   sessionId,
-  onClose
+  onClose,
+  onSessionExpired
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -84,6 +86,10 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
               if (errText && errText.length < 240) errMsg = errText;
             }
           } catch {}
+          if (response.status === 401) {
+            onSessionExpired?.(errMsg);
+            return;
+          }
           throw new Error(errMsg);
         }
 
@@ -148,7 +154,7 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
         URL.revokeObjectURL(activeBlobUrl);
       }
     };
-  }, [proxiedUrl, sessionId, retryNonce]);
+  }, [proxiedUrl, sessionId, retryNonce, onSessionExpired]);
 
   // Render current page onto canvas
   useEffect(() => {

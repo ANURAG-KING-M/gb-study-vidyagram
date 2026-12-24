@@ -1,8 +1,11 @@
+import 'dotenv/config';
 import express from 'express';
 import type { Request, Response } from 'express';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
+import { Readable } from 'stream';
+import type { ReadableStream as WebReadableStream } from 'stream/web';
 import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -11,146 +14,363 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const PORT = 3000;
 
-app.use(express.json({ limit: '5mb' }));
+app.use(express.json({ limit: '2mb' }));
 
-// Enable CORS for all media/API requests
 app.use((_req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
   res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Range, X-Session-Id');
-  res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, OPTIONS');
+  res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   next();
 });
 
-const cache = new Map<string, { time: number; data: unknown }>();
-const classMetaCache = new Map<string, { title: string; ytUrl: string; pdfUrl: string }>();
-const expiredCourseMap = new Map<string, number>();
-const resolvedCourseAliases = new Map<string, string[]>();
-const CACHE_TTL = 1000 * 60 * 30; // 30 mins
-const VIDEO_CACHE_TTL = 1000 * 60 * 10; // 10 mins for signed stream URLs
-const EXPIRED_COURSE_TTL = 1000 * 60 * 15; // 15 mins before retrying a 401 course token
-
-const UPSTREAM_BASE = 'https://vidyagram.studybeepro.site';
-const DEFAULT_USER_ID = '6ad040f0194fc7878e76a090';
+const VIDYAGRAM_SITE_URL = String(process.env.VIDYAGRAM_SITE_URL || 'https://www.vidyagram.online')
+  .trim()
+  .replace(/\/+$/, '');
+const VIDYAGRAM_API_BASE = String(process.env.VIDYAGRAM_API_BASE || 'https://backend.vidyagramar.com/api')
+  .trim()
+  .replace(/\/+$/, '');
+const VIDYAGRAM_CUSTOMER_ID = Number(process.env.VIDYAGRAM_CUSTOMER_ID || 781);
 
 const UPSTREAM_HEADERS = {
   'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-  'Referer': `${UPSTREAM_BASE}/`,
-  'Accept': 'application/json, text/plain, */*'
+  Origin: VIDYAGRAM_SITE_URL,
+  Referer: `${VIDYAGRAM_SITE_URL}/`,
+  Accept: 'application/json, text/plain, */*'
 };
 
-const COURSE_FALLBACK_PRIORITIES: Record<string, string[]> = {
-  // Railway Station Master 2026-27 Target Batch -> Railway Group D, Vande Bharat, Maths VOD, Prahar 4.0, Mains Capsule
-  '6ae53b691715d599260b860b': [
-    '6ae53b691715d599260b8607',
-    '6ad5fa6d308a95d039c36eb0',
-    '6afad7395a29af4b0e6b5368',
-    '6ad5fa04308a95d039c33fb8',
-    '6ad5fa4c308a95d039c360fe',
-    '6ad5f983308a95d039c2f175',
-    '6ad5faa0308a95d039c38b1f',
-    '6ad5faa0308a95d039c38bf5',
-    '6af60685ffad9f2e8208e587'
-  ],
-  // Prahar 2.0 Combo Batch
-  '6af226e8575079017e4f82b5': [
-    '6af226f677293308179d84d1',
-    '6ad5faa0308a95d039c38b1f',
-    '6ad5fa05308a95d039c346d7',
-    '6ad5fa87308a95d039c3810f',
-    '6ad5fa88308a95d039c381d9',
-    '6ad5f9ea308a95d039c33b8c'
-  ],
-  // Champions 3.0 Maths Special
-  '6ad5fa17308a95d039c34fcd': [
-    '6ad5fa87308a95d039c3810f',
-    '6ad5faa0308a95d039c38bf5',
-    '6ad5f9ce308a95d039c32feb',
-    '6ad5f983308a95d039c2f175',
-    '6ad5fa4c308a95d039c360fe',
-    '6ad5faa0308a95d039c38b1f'
-  ],
-  // English Special 2.0
-  '6ad5fa18308a95d039c350bc': [
-    '6ad5fa88308a95d039c381d9',
-    '6ad5faa1308a95d039c38c28',
-    '6af18cb713080deefdb7153a',
-    '6ad5f9d1308a95d039c3313f',
-    '6ad5faa0308a95d039c38b1f'
-  ],
-  // Science Special 2.0
-  '6ad5fc155d6ddda93f0f52ec': [
-    '6ad5f9ea308a95d039c33b8c',
-    '6ad5fa7c308a95d039c379ba',
-    '6ad5fa90308a95d039c383fc',
-    '6ad5faa0308a95d039c38b1f'
-  ],
-  // UPSSSC PET 2026
-  '6ad5fa85308a95d039c37e3c': [
-    '6ae1a20e6ad5394897821878',
-    '6ad5fa61308a95d039c36703',
-    '6ad5faa0308a95d039c38b1f'
-  ],
-  // Lucent Bihar Exams
-  '6af171815b0976f84de7a553': [
-    '6ad5faa3308a95d039c38ccc',
-    '6ad5faa0308a95d039c38b1f',
-    '6ae53b691715d599260b8607'
-  ]
-};
+const DATA_DIR = path.join(__dirname, '.data');
+const USER_STORE_FILE = path.join(DATA_DIR, 'user_store.json');
 
-function isCourseMarkedExpired(courseId: string): boolean {
-  const ts = expiredCourseMap.get(courseId);
-  if (!ts) return false;
-  if (Date.now() - ts > EXPIRED_COURSE_TTL) {
-    expiredCourseMap.delete(courseId);
-    return false;
+interface SessionRecord {
+  sessionId: string;
+  userId: string;
+  loginId: string;
+  firstName: string;
+  token: string;
+  enrolledIds: string[];
+  createdAt: string;
+}
+
+interface PersistedUserStore {
+  sessions: Record<string, SessionRecord>;
+  enrolledByUser: Record<string, string[]>;
+}
+
+function ensureDataDir() {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
   }
-  return true;
 }
 
-function recordWorkingAlias(primaryCourseId: string, workingCourseId: string) {
-  if (!primaryCourseId || !workingCourseId || primaryCourseId === workingCourseId) return;
-  const current = resolvedCourseAliases.get(primaryCourseId) || [];
-  const next = [workingCourseId, ...current.filter((id) => id !== workingCourseId)].slice(0, 12);
-  resolvedCourseAliases.set(primaryCourseId, next);
+function loadUserStore(): PersistedUserStore {
+  try {
+    if (fs.existsSync(USER_STORE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(USER_STORE_FILE, 'utf8')) as Partial<PersistedUserStore>;
+      return {
+        sessions: parsed.sessions && typeof parsed.sessions === 'object' ? parsed.sessions : {},
+        enrolledByUser: parsed.enrolledByUser && typeof parsed.enrolledByUser === 'object' ? parsed.enrolledByUser : {}
+      };
+    }
+  } catch (err) {
+    console.warn('Could not load session store:', (err as Error).message);
+  }
+  return { sessions: {}, enrolledByUser: {} };
 }
 
-async function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs = 8000): Promise<globalThis.Response> {
+const userStore: PersistedUserStore = loadUserStore();
+
+function saveUserStore() {
+  try {
+    ensureDataDir();
+    fs.writeFileSync(USER_STORE_FILE, JSON.stringify(userStore, null, 2), 'utf8');
+  } catch (err) {
+    console.warn('Could not persist session store:', (err as Error).message);
+  }
+}
+
+function resolveSessionFromReq(req: Request): SessionRecord | null {
+  const sessionId = String(
+    req.headers['x-session-id'] ||
+      req.query.session_id ||
+      (req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>).sessionId : '') ||
+      ''
+  ).trim();
+  if (!sessionId) return null;
+  return userStore.sessions[sessionId] || null;
+}
+
+function buildAuthHeaders(session: SessionRecord): Record<string, string> {
+  const headers: Record<string, string> = { ...UPSTREAM_HEADERS };
+  if (session.token) {
+    headers.Authorization = `Bearer ${session.token}`;
+  }
+  return headers;
+}
+
+function decodeJwtPayload(token: string): Record<string, unknown> | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length < 2) return null;
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const json = Buffer.from(b64, 'base64').toString('utf8');
+    return JSON.parse(json) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function isTokenNearExpiry(token: string): boolean {
+  const payload = decodeJwtPayload(token);
+  const exp = Number(payload?.exp || 0);
+  if (!exp) return false;
+  return exp * 1000 <= Date.now() + 1000 * 60 * 60 * 3; // within 3 hours of expiry (matches vidyagram.online)
+}
+
+const myCoursesCache = new Map<string, { batches: NormalizedBatch[]; fetchedAt: number }>();
+const playbackCache = new Map<
+  string,
+  { streamUrl: string; streamType: 'hls' | 'mp4'; title: string; expiresAtMs: number }
+>();
+
+function clearUserCaches(userId: string, sessionId?: string) {
+  if (sessionId) myCoursesCache.delete(sessionId);
+  const prefix = `${userId}_`;
+  for (const key of Array.from(playbackCache.keys())) {
+    if (key.startsWith(prefix)) playbackCache.delete(key);
+  }
+}
+
+function invalidateSession(session: SessionRecord) {
+  delete userStore.sessions[session.sessionId];
+  clearUserCaches(session.userId, session.sessionId);
+  saveUserStore();
+}
+
+function isUpstreamUnauthorized(
+  status: number,
+  json?: { state?: unknown; msg?: string; message?: string; error?: string } | null
+): boolean {
+  if (status === 401 || Number(json?.state) === 401) return true;
+  const text = String(json?.msg || json?.message || json?.error || '');
+  return /session has been terminated|session expired|invalid token|unauthorized/i.test(text);
+}
+
+async function tryRefreshSessionToken(session: SessionRecord, force = false): Promise<boolean> {
+  if (!session.token) return false;
+  if (!force && !isTokenNearExpiry(session.token)) return true;
+
+  try {
+    const res = await fetchWithTimeout(
+      `${VIDYAGRAM_API_BASE}/users/refresh-token`,
+      {
+        method: 'POST',
+        headers: buildAuthHeaders(session)
+      },
+      8000
+    );
+    const parsed = (await res.json().catch(() => null)) as {
+      state?: number;
+      msg?: string;
+      data?: { token?: string };
+    } | null;
+    if (isUpstreamUnauthorized(res.status, parsed)) {
+      invalidateSession(session);
+      return false;
+    }
+    if (!res.ok) return !force;
+    const newToken = String(parsed?.data?.token || '').trim();
+    if (newToken) {
+      session.token = newToken;
+      saveUserStore();
+      return true;
+    }
+    return !force;
+  } catch {
+    return !force;
+  }
+}
+
+async function refreshSessionTokenIfNeeded(session: SessionRecord): Promise<boolean> {
+  return tryRefreshSessionToken(session, false);
+}
+
+async function fetchVidyagramWith401Retry(
+  session: SessionRecord,
+  url: string,
+  buildInit: (headers: Record<string, string>) => RequestInit,
+  options: {
+    timeoutMs?: number;
+    maxRetries?: number;
+    label?: string;
+    logTextBody?: boolean;
+  } = {}
+): Promise<globalThis.Response> {
+  let res = await fetchWith503Retry(url, buildInit(buildAuthHeaders(session)), options);
+  if (res.status === 401) {
+    try {
+      await res.body?.cancel();
+    } catch {}
+    const refreshed = await tryRefreshSessionToken(session, true);
+    if (refreshed) {
+      res = await fetchWith503Retry(url, buildInit(buildAuthHeaders(session)), options);
+    }
+  }
+  return res;
+}
+
+const SENSITIVE_PARAM_RE = /^(token|token_path|key|api_key|apikey|auth|authorization|secret|sig|signature|hdnts|policy|key-pair-id|expires|password|otp)$/i;
+const SENSITIVE_HEADER_RE = /^(authorization|x-auth-token|cookie|set-cookie|x-api-key|proxy-authorization)$/i;
+
+function sanitizeUrlForLog(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    for (const [k, v] of Array.from(u.searchParams.entries())) {
+      if (SENSITIVE_PARAM_RE.test(k)) {
+        u.searchParams.set(k, '[REDACTED]');
+      } else if (k.toLowerCase() === 'url' && /^https?:\/\//i.test(v)) {
+        u.searchParams.set(k, sanitizeUrlForLog(v));
+      }
+    }
+    return u.toString();
+  } catch {
+    return rawUrl.replace(/([?&](?:token|key|api_key|auth|secret|sig|signature|hdnts|policy|expires|password)=)[^&\s]+/gi, '$1[REDACTED]');
+  }
+}
+
+function sanitizeHeadersForLog(headers: Headers): Record<string, string> {
+  const out: Record<string, string> = {};
+  headers.forEach((val, key) => {
+    out[key] = SENSITIVE_HEADER_RE.test(key) ? '[REDACTED]' : val;
+  });
+  return out;
+}
+
+function sanitizeBodyForLog(text: string, maxLen = 500): string {
+  if (!text) return '';
+  const redacted = text
+    .replace(/("(?:token|access_token|refresh_token|api_key|apikey|secret|password|auth|preAuthToken)"\s*:\s*")[^"]*(")/gi, '$1[REDACTED]$2')
+    .replace(/((?:token|key|api_key|auth|secret|sig|signature|hdnts|policy|password)=)[^&\s"']+/gi, '$1[REDACTED]')
+    .replace(/(Bearer\s+)[A-Za-z0-9\-._~+/]+=*/gi, '$1[REDACTED]');
+  return redacted.length > maxLen ? `${redacted.slice(0, maxLen)}...[truncated]` : redacted;
+}
+
+function parseRetryAfterMs(headerVal: string | null): number | null {
+  if (!headerVal) return null;
+  const trimmed = headerVal.trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) {
+    const secs = parseInt(trimmed, 10);
+    return secs > 0 ? Math.min(secs * 1000, 15000) : null;
+  }
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isNaN(dateMs)) {
+    const diff = dateMs - Date.now();
+    return diff > 0 ? Math.min(diff, 15000) : null;
+  }
+  return null;
+}
+
+function waitAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new Error('Aborted'));
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('Aborted'));
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 12000,
+  externalSignal?: AbortSignal
+): Promise<globalThis.Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
   try {
     return await fetch(url, { ...init, signal: controller.signal });
   } finally {
     clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
   }
+}
+
+async function fetchWith503Retry(
+  url: string,
+  init: RequestInit = {},
+  options: {
+    timeoutMs?: number;
+    maxRetries?: number;
+    label?: string;
+    logTextBody?: boolean;
+    signal?: AbortSignal;
+  } = {}
+): Promise<globalThis.Response> {
+  const {
+    timeoutMs = 12000,
+    maxRetries = 3,
+    label = 'vidyagram',
+    logTextBody = false,
+    signal
+  } = options;
+  const safeUrl = sanitizeUrlForLog(url);
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const res = await fetchWithTimeout(url, init, timeoutMs, signal);
+    const ct = res.headers.get('content-type') || '';
+    const isTextLike = /^(text\/|application\/(json|javascript|xml|vnd\.apple\.mpegurl|x-mpegurl))/i.test(ct) || ct === '';
+
+    if (!res.ok || logTextBody) {
+      let bodyLog = '';
+      if (isTextLike) {
+        try {
+          bodyLog = sanitizeBodyForLog(await res.clone().text());
+        } catch {
+          bodyLog = '[unreadable body]';
+        }
+      } else {
+        bodyLog = `[binary body: ${ct || 'unknown'}]`;
+      }
+      console.log(`[${label}] attempt=${attempt + 1}/${maxRetries + 1} url=${safeUrl} status=${res.status}`, {
+        headers: sanitizeHeadersForLog(res.headers),
+        ...(bodyLog ? { body: bodyLog } : {})
+      });
+    }
+
+    if (res.status !== 503 || attempt >= maxRetries) {
+      return res;
+    }
+
+    try {
+      await res.body?.cancel();
+    } catch {}
+
+    const retryAfterHeader = res.headers.get('retry-after');
+    const retryAfterMs = parseRetryAfterMs(retryAfterHeader);
+    const delayMs = retryAfterMs ?? Math.min(1000 * Math.pow(2, attempt), 8000);
+    console.warn(`[${label}] Upstream returned 503 (Retry-After: ${retryAfterHeader || 'none'}). Retrying in ${delayMs}ms...`);
+    await waitAbortable(delayMs, signal);
+  }
+
+  throw new Error('Exhausted 503 retries');
 }
 
 function wrapImgProxy(url?: string): string {
   const u = String(url || '').trim();
   if (!u || !/^https?:\/\//i.test(u)) return '';
   return `/api/img_proxy?url=${encodeURIComponent(u)}`;
-}
-
-function unwrapImgProxy(url?: string): string {
-  const u = String(url || '').trim();
-  if (!u) return '';
-  if (u.startsWith('/api/img_proxy')) {
-    try {
-      const parsed = new URL(u, 'http://localhost');
-      const target = parsed.searchParams.get('url');
-      if (target) return target.trim();
-    } catch {}
-  }
-  return u;
-}
-
-function formatThumbForClient(url?: string): string {
-  const u = String(url || '').trim();
-  if (!u) return '';
-  if (u.startsWith('/api/img_proxy') || u.startsWith('/assets/') || u.startsWith('data:image/')) {
-    return u;
-  }
-  return wrapImgProxy(u);
 }
 
 function extractYoutubeId(raw?: string): string {
@@ -166,1230 +386,392 @@ function extractYoutubeId(raw?: string): string {
   return '';
 }
 
-interface UpstreamBatchJsonCourse {
-  oldId?: string | number;
-  newId?: string | null;
-  title?: string;
-  thumbnail?: string;
-}
-
-interface UpstreamBatchItem {
-  id?: string | number;
-  _id?: string | number;
-  courseId?: string | number;
-  course_id?: string | number;
-  name?: string;
-  title?: string;
-  thumbnail?: string;
-  image?: string;
-  banner?: string;
-}
-
 interface NormalizedBatch {
   id: string;
-  oldId?: string;
   title: string;
   thumbnail: string;
   category?: string;
   tag?: string;
 }
 
-async function getUpstreamBatchesJson(): Promise<{
-  map: Map<string, string>;
-  courses: UpstreamBatchJsonCourse[];
-}> {
-  const cacheKey = 'upstream_batches_json';
-  const cached = cache.get(cacheKey);
-  if (cached && Date.now() - cached.time < CACHE_TTL) {
-    return cached.data as { map: Map<string, string>; courses: UpstreamBatchJsonCourse[] };
-  }
-
-  const map = new Map<string, string>();
-  let courses: UpstreamBatchJsonCourse[] = [];
-  try {
-    const res = await fetch(`${UPSTREAM_BASE}/batches.json`, { headers: UPSTREAM_HEADERS });
-    if (res.ok) {
-      const json = (await res.json()) as { courses?: UpstreamBatchJsonCourse[] };
-      courses = Array.isArray(json.courses) ? json.courses : [];
-      for (const c of courses) {
-        if (c.oldId && c.newId) {
-          map.set(String(c.oldId).trim(), String(c.newId).trim());
-        }
-      }
-    }
-  } catch (err) {
-    console.warn('Could not load old->new batch map:', (err as Error).message);
-  }
-
-  const result = { map, courses };
-  cache.set(cacheKey, { time: Date.now(), data: result });
-  return result;
-}
-
-async function getOldToNewCourseMap(): Promise<Map<string, string>> {
-  const { map } = await getUpstreamBatchesJson();
-  const merged = new Map<string, string>(map);
-  const { newList } = readPublicBatchesFile();
-  for (const item of newList) {
-    if (item.oldId && item.id) {
-      merged.set(String(item.oldId).trim(), String(item.id).trim());
-    }
-  }
-  return merged;
-}
-
-async function resolveCourseId(rawId: string): Promise<string> {
-  const trimmed = String(rawId || '').trim();
-  if (/^[a-f0-9]{24}$/i.test(trimmed)) {
-    return trimmed;
-  }
-  const map = await getOldToNewCourseMap();
-  return map.get(trimmed) || trimmed;
-}
-
-const DATA_DIR = path.join(__dirname, '.data');
-const USER_STORE_FILE = path.join(DATA_DIR, 'user_store.json');
-const CATALOG_CACHE_FILE = path.join(DATA_DIR, 'catalog_cache.json');
-const PUBLIC_BATCHES_FILE = path.join(__dirname, 'public', 'batches.json');
-const DIST_BATCHES_FILE = path.join(__dirname, 'dist', 'batches.json');
-const SEED_BATCHES_FILE = path.join(__dirname, 'src', 'data', 'batches.json');
-const EDITED_BATCHES_FILE = path.join(DATA_DIR, 'edited_batches.json');
-let cachedSeedNumericIds: Set<string> | null = null;
-let lastPublicBatchesMtime = 0;
-
-function loadEditedBatchIds(): Set<string> {
-  try {
-    if (fs.existsSync(EDITED_BATCHES_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(EDITED_BATCHES_FILE, 'utf8'));
-      if (Array.isArray(parsed)) {
-        return new Set(parsed.map((x) => String(x).trim()).filter(Boolean));
-      }
-    }
-  } catch {}
-  return new Set<string>();
-}
-
-const locallyEditedBatchIds = loadEditedBatchIds();
-
-function saveEditedBatchIds() {
-  try {
-    ensureDataDir();
-    fs.writeFileSync(EDITED_BATCHES_FILE, JSON.stringify(Array.from(locallyEditedBatchIds), null, 2), 'utf8');
-  } catch {}
-}
-
-interface UserAccountRecord {
-  accountKey: string;
-  userId: string;
-  mobile: string;
-  email?: string;
-  firstName: string;
-  token: string;
-  enrolledIds: string[];
-  syncedBatches: NormalizedBatch[];
-  updatedAt: string;
-}
-
-interface SessionRecord {
-  sessionId: string;
-  accountKey: string;
-  userId: string;
-  mobile: string;
-  email?: string;
-  firstName: string;
-  token: string;
-  createdAt: string;
-}
-
-interface PersistedUserStore {
-  accounts: Record<string, UserAccountRecord>;
-  sessions: Record<string, SessionRecord>;
-}
-
-function ensureDataDir() {
-  try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-    }
-  } catch (err) {
-    console.warn('Could not create .data dir:', (err as Error).message);
-  }
-}
-
-function loadUserStore(): PersistedUserStore {
-  try {
-    if (fs.existsSync(USER_STORE_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(USER_STORE_FILE, 'utf8')) as Partial<PersistedUserStore>;
-      return {
-        accounts: parsed.accounts && typeof parsed.accounts === 'object' ? parsed.accounts : {},
-        sessions: parsed.sessions && typeof parsed.sessions === 'object' ? parsed.sessions : {}
-      };
-    }
-  } catch (err) {
-    console.warn('Could not read user store:', (err as Error).message);
-  }
-  return { accounts: {}, sessions: {} };
-}
-
-const userStore: PersistedUserStore = loadUserStore();
-
-function saveUserStore() {
-  try {
-    ensureDataDir();
-    fs.writeFileSync(USER_STORE_FILE, JSON.stringify(userStore, null, 2), 'utf8');
-  } catch (err) {
-    console.warn('Could not persist user store:', (err as Error).message);
-  }
-}
-
-function saveCatalogCache(list: NormalizedBatch[]) {
-  try {
-    ensureDataDir();
-    fs.writeFileSync(
-      CATALOG_CACHE_FILE,
-      JSON.stringify({ new: list, old: [], total: list.length, updatedAt: new Date().toISOString() }),
-      'utf8'
-    );
-  } catch (err) {
-    console.warn('Could not persist catalog cache:', (err as Error).message);
-  }
-}
-
-function normalizeBatchTitle(title?: string): string {
-  return String(title || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
-}
-
-function getLegacySeedNumericIds(): Set<string> {
-  if (cachedSeedNumericIds) return cachedSeedNumericIds;
-  const set = new Set<string>();
-  try {
-    if (fs.existsSync(SEED_BATCHES_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(SEED_BATCHES_FILE, 'utf8')) as {
-        new?: Array<{ id?: string | number }>;
-      };
-      for (const item of parsed.new || []) {
-        const idStr = String(item?.id ?? '').trim();
-        if (/^\d+$/.test(idStr)) {
-          set.add(idStr);
-        }
-      }
-    }
-  } catch {}
-  cachedSeedNumericIds = set;
-  return set;
-}
-
-function toStoredBatchRecord(batch: NormalizedBatch): Record<string, unknown> {
-  const storedId: string | number = /^\d+$/.test(batch.id) && batch.id.length <= 12 && !batch.oldId
-    ? Number(batch.id)
-    : batch.id;
-  const record: Record<string, unknown> = {
-    id: storedId,
-    title: batch.title,
-    thumbnail: unwrapImgProxy(batch.thumbnail)
-  };
-  if (batch.oldId) record.oldId = batch.oldId;
-  if (batch.category) record.category = batch.category;
-  if (batch.tag) record.tag = batch.tag;
-  return record;
-}
-
-function formatBatchForClient(batch: NormalizedBatch): NormalizedBatch {
+function normalizeCourseObject(rawItem: Record<string, unknown>, defaultTag?: string): NormalizedBatch | null {
+  const item =
+    rawItem.course && typeof rawItem.course === 'object'
+      ? (rawItem.course as Record<string, unknown>)
+      : rawItem;
+  const id = String(item.id || item._id || item.courseId || item.course_id || '').trim();
+  if (!id) return null;
+  const title = String(item.title || item.name || item.courseName || item.course_name || `Batch ${id}`).trim();
+  const rawThumb = String(item.bannerWebsite || item.banner || item.thumbnail || item.image || '').trim();
+  const tag = item.isLive ? 'Live' : item.isRecorded ? 'Recorded' : item.isFree ? 'Free' : defaultTag;
   return {
-    id: String(batch.id),
-    ...(batch.oldId ? { oldId: batch.oldId } : {}),
-    title: batch.title,
-    thumbnail: formatThumbForClient(batch.thumbnail),
-    ...(batch.category ? { category: batch.category } : {}),
-    ...(batch.tag ? { tag: batch.tag } : {})
+    id,
+    title,
+    thumbnail: wrapImgProxy(rawThumb),
+    ...(tag ? { tag } : {})
   };
 }
 
-function getPublicBatchesMtime(): number {
-  try {
-    if (fs.existsSync(PUBLIC_BATCHES_FILE)) {
-      return fs.statSync(PUBLIC_BATCHES_FILE).mtimeMs;
-    }
-  } catch {}
-  return 0;
-}
-
-function readPublicBatchesFile(): {
-  newList: NormalizedBatch[];
-  oldList: NormalizedBatch[];
-} {
-  const candidates = [PUBLIC_BATCHES_FILE, DIST_BATCHES_FILE, SEED_BATCHES_FILE];
-  for (const filePath of candidates) {
-    try {
-      if (!fs.existsSync(filePath)) continue;
-      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as {
-        new?: Array<Record<string, unknown>>;
-        old?: Array<Record<string, unknown>>;
-      };
-      const normalizeList = (arr?: Array<Record<string, unknown>>): NormalizedBatch[] => {
-        if (!Array.isArray(arr)) return [];
-        const out: NormalizedBatch[] = [];
-        for (const item of arr) {
-          if (!item || typeof item !== 'object') continue;
-          const id = String(item.id ?? '').trim();
-          const title = String(item.title ?? '').trim();
-          if (!id || !title) continue;
-          const oldId = item.oldId ? String(item.oldId).trim() : undefined;
-          const thumbnail = String(item.thumbnail ?? '').trim();
-          const category = item.category ? String(item.category).trim() : undefined;
-          const tag = item.tag ? String(item.tag).trim() : undefined;
-          out.push({ id, oldId, title, thumbnail, category, tag });
-        }
-        return out;
-      };
-      if (filePath === PUBLIC_BATCHES_FILE) {
-        lastPublicBatchesMtime = getPublicBatchesMtime();
-      }
-      return {
-        newList: normalizeList(parsed.new),
-        oldList: normalizeList(parsed.old)
-      };
-    } catch (err) {
-      console.warn(`Could not read ${filePath}:`, (err as Error).message);
-    }
-  }
-  return { newList: [], oldList: [] };
-}
-
-function writePublicBatchesFile(list: NormalizedBatch[], oldList: NormalizedBatch[] = []) {
-  try {
-    const publicDir = path.dirname(PUBLIC_BATCHES_FILE);
-    if (!fs.existsSync(publicDir)) {
-      fs.mkdirSync(publicDir, { recursive: true });
-    }
-    const payload: Record<string, unknown> = {
-      new: list.map(toStoredBatchRecord)
-    };
-    if (oldList.length > 0) {
-      payload.old = oldList.map(toStoredBatchRecord);
-    }
-    const serialized = `${JSON.stringify(payload, null, 4)}\n`;
-    const tmpFile = `${PUBLIC_BATCHES_FILE}.tmp`;
-    fs.writeFileSync(tmpFile, serialized, 'utf8');
-    fs.renameSync(tmpFile, PUBLIC_BATCHES_FILE);
-    lastPublicBatchesMtime = getPublicBatchesMtime();
-
-    if (fs.existsSync(path.dirname(DIST_BATCHES_FILE))) {
-      try {
-        fs.writeFileSync(DIST_BATCHES_FILE, serialized, 'utf8');
-      } catch {}
-    }
-
-    const clientList = list.map(formatBatchForClient);
-    saveCatalogCache(clientList);
-    cache.set('live_batches_public', {
-      time: Date.now(),
-      data: { new: clientList, old: [], total: clientList.length }
-    });
-  } catch (err) {
-    console.warn('Could not persist public/batches.json:', (err as Error).message);
-  }
-}
-
-function upsertBatchesInPublicFile(
-  incoming: NormalizedBatch[],
-  options: { markCustomEdit?: boolean; prependNew?: boolean; pruneObsoleteSeed?: boolean } = {}
-): NormalizedBatch[] {
-  const { markCustomEdit = false, prependNew = false, pruneObsoleteSeed = false } = options;
-  const { newList: existingList, oldList } = readPublicBatchesFile();
-  if (!Array.isArray(incoming) || incoming.length === 0) {
-    return existingList.map(formatBatchForClient);
-  }
-
-  const working: NormalizedBatch[] = existingList.map((b) => ({
-    ...b,
-    thumbnail: unwrapImgProxy(b.thumbnail)
-  }));
-  const seedNumericIds = getLegacySeedNumericIds();
-  let changed = false;
-
-  const findIndexForIncoming = (item: NormalizedBatch): number => {
-    const targetId = String(item.id).trim();
-    const targetOldId = item.oldId ? String(item.oldId).trim() : '';
-
-    const exactIdx = working.findIndex(
-      (b) =>
-        b.id === targetId ||
-        (b.oldId && b.oldId === targetId) ||
-        (targetOldId !== '' && (b.id === targetOldId || b.oldId === targetOldId))
-    );
-    if (exactIdx !== -1) return exactIdx;
-
-    if (pruneObsoleteSeed && /^[a-f0-9]{24}$/i.test(targetId)) {
-      const normIncomingTitle = normalizeBatchTitle(item.title);
-      if (normIncomingTitle) {
-        return working.findIndex(
-          (b) =>
-            seedNumericIds.has(b.id) &&
-            /^\d+$/.test(b.id) &&
-            normalizeBatchTitle(b.title) === normIncomingTitle
-        );
-      }
-    }
-    return -1;
-  };
-
-  for (const rawItem of incoming) {
-    if (!rawItem || !rawItem.id || !rawItem.title) continue;
-    const itemId = String(rawItem.id).trim();
-    const itemTitle = String(rawItem.title).trim();
-    const itemThumb = unwrapImgProxy(rawItem.thumbnail);
-    const itemOldId = rawItem.oldId ? String(rawItem.oldId).trim() : undefined;
-    const itemCategory = rawItem.category ? String(rawItem.category).trim() : undefined;
-    const itemTag = rawItem.tag ? String(rawItem.tag).trim() : undefined;
-
-    if (markCustomEdit) {
-      locallyEditedBatchIds.add(itemId);
-    }
-
-    const idx = findIndexForIncoming({
-      id: itemId,
-      oldId: itemOldId,
-      title: itemTitle,
-      thumbnail: itemThumb
-    });
-
-    if (idx === -1) {
-      const newEntry: NormalizedBatch = {
-        id: itemId,
-        ...(itemOldId ? { oldId: itemOldId } : {}),
-        title: itemTitle,
-        thumbnail: itemThumb,
-        ...(itemCategory ? { category: itemCategory } : {}),
-        ...(itemTag ? { tag: itemTag } : {})
-      };
-      if (prependNew) {
-        working.unshift(newEntry);
-      } else {
-        working.push(newEntry);
-      }
-      changed = true;
-    } else {
-      const current = working[idx];
-      const upgradedOldId =
-        current.id !== itemId && /^\d+$/.test(current.id)
-          ? current.id
-          : itemOldId || current.oldId;
-      const isLocallyLocked = !markCustomEdit && locallyEditedBatchIds.has(current.id);
-      if (isLocallyLocked) continue;
-
-      const isPlaceholderTitle = itemTitle.startsWith('Vidyagram Batch (') && !current.title.startsWith('Vidyagram Batch (');
-      const nextTitle = isPlaceholderTitle ? current.title : itemTitle || current.title;
-      const nextThumb = markCustomEdit ? itemThumb : itemThumb || current.thumbnail;
-      const nextCategory = markCustomEdit ? itemCategory ?? current.category : itemCategory || current.category;
-      const nextTag = markCustomEdit ? itemTag ?? current.tag : itemTag || current.tag;
-
-      if (
-        current.id !== itemId ||
-        current.title !== nextTitle ||
-        current.thumbnail !== nextThumb ||
-        (upgradedOldId || undefined) !== (current.oldId || undefined) ||
-        (nextCategory || undefined) !== (current.category || undefined) ||
-        (nextTag || undefined) !== (current.tag || undefined)
-      ) {
-        working[idx] = {
-          id: itemId,
-          ...(upgradedOldId ? { oldId: upgradedOldId } : {}),
-          title: nextTitle,
-          thumbnail: nextThumb,
-          ...(nextCategory ? { category: nextCategory } : {}),
-          ...(nextTag ? { tag: nextTag } : {})
-        };
-        changed = true;
-      }
-    }
-  }
-
-  let finalList = working;
-  if (pruneObsoleteSeed && incoming.length > 0) {
-    const incomingIds = new Set(incoming.map((b) => String(b.id).trim()));
-    const filtered = working.filter((b) => {
-      if (incomingIds.has(b.id)) return true;
-      if (locallyEditedBatchIds.has(b.id)) return true;
-      if (seedNumericIds.has(b.id) && /^\d+$/.test(b.id)) {
-        changed = true;
-        return false;
-      }
-      return true;
-    });
-    finalList = filtered;
-  }
-
-  if (markCustomEdit) {
-    saveEditedBatchIds();
-  }
-
-  if (changed) {
-    writePublicBatchesFile(finalList, oldList);
-  }
-
-  return finalList.map(formatBatchForClient);
-}
-
-function getAccountKey(userId?: string, mobile?: string, email?: string): string {
-  const uid = String(userId || '').trim();
-  if (uid) return `uid:${uid.includes('@') ? uid.toLowerCase() : uid}`;
-  const em = String(email || '').trim().toLowerCase();
-  if (em) return `uid:${em}`;
-  const mob = String(mobile || '').replace(/\D+/g, '').trim();
-  return mob ? `mob:${mob}` : '';
-}
-
-function findAccountRecord(params: {
-  accountKey?: string;
-  userId?: string;
-  mobile?: string;
-  email?: string;
-}): UserAccountRecord | null {
-  const { accountKey, userId, mobile, email } = params;
-  if (accountKey && userStore.accounts[accountKey]) {
-    return userStore.accounts[accountKey];
-  }
-  const cleanUid = String(userId || '').trim().toLowerCase();
-  const cleanEmail = String(email || (cleanUid.includes('@') ? cleanUid : '')).trim().toLowerCase();
-  const cleanMob = String(mobile || '').replace(/\D+/g, '').trim();
-
-  for (const acc of Object.values(userStore.accounts)) {
-    if (cleanUid && String(acc.userId || '').trim().toLowerCase() === cleanUid) return acc;
-    if (cleanEmail && String(acc.email || '').trim().toLowerCase() === cleanEmail) return acc;
-    if (cleanMob && String(acc.mobile || '').replace(/\D+/g, '').trim() === cleanMob) return acc;
-  }
-  return null;
-}
-
-const COMBO_SUB_BATCH_MAP: Record<string, string[]> = {
-  // ⚔️ प्रहार COMBO BATCH (By Team Vidyagram) 🏆
-  '6ad5fa05308a95d039c346d7': [
-    '6ad5f9ce308a95d039c32feb',
-    '6ad5f9d1308a95d039c3313f',
-    '6ad5f9d7308a95d039c33405',
-    '6ad5fa0d308a95d039c347e3',
-    '6ad5f9ea308a95d039c33b8c',
-    '6ad5f9e8308a95d039c33a7b',
-    '6ad5f9d4308a95d039c332e4'
-  ],
-  // ⚔️ प्रहार 2.0 COMBO BATCH (By Team Vidyagram) 🏆
-  '6af226e8575079017e4f82b5': [
-    '6ad5fa17308a95d039c34fcd',
-    '6ad5fa18308a95d039c350bc',
-    '6ad5fa1a308a95d039c3521f',
-    '6ad5fa25308a95d039c35407',
-    '6ad5fc155d6ddda93f0f52ec'
-  ],
-  // ⚔️ प्रहार 3.0 Combo Batch (By Team Vidyagram) 🏆
-  '6af226f677293308179d84d1': [
-    '6ad5fa87308a95d039c3810f',
-    '6ad5fa88308a95d039c3816f',
-    '6ad5fa88308a95d039c381d9',
-    '6ad5fa90308a95d039c383fc',
-    '6ad5fa8b308a95d039c382f3',
-    '6ad5fa8c308a95d039c38349'
-  ],
-  // 3 in 1 Mastery Course By Aditya Sir
-  '6af18ccb26cfab8d7c4459ca': [
-    '6ad5fa96308a95d039c387f6',
-    '6ad5fa96308a95d039c38833',
-    '6ad5fa97308a95d039c3886e'
-  ]
-};
-
-function mergeUniqueIds(...groups: Array<Array<string | number> | undefined>): string[] {
+function extractMyCourses(raw: unknown): NormalizedBatch[] {
   const seen = new Set<string>();
-  const out: string[] = [];
-  for (const grp of groups) {
-    if (!Array.isArray(grp)) continue;
-    for (const raw of grp) {
-      const id = String(raw || '').trim();
-      if (!id || seen.has(id)) continue;
-      seen.add(id);
-      out.push(id);
-    }
-  }
-  return out;
-}
-
-function mergeBatches(...lists: Array<NormalizedBatch[] | undefined>): NormalizedBatch[] {
-  const map = new Map<string, NormalizedBatch>();
-  for (const list of lists) {
-    if (!Array.isArray(list)) continue;
-    for (const item of list) {
-      if (!item || !item.id) continue;
-      const id = String(item.id).trim();
-      if (!id) continue;
-      const existing = map.get(id);
-      if (!existing) {
-        map.set(id, {
-          id,
-          oldId: item.oldId,
-          title: item.title,
-          thumbnail: item.thumbnail,
-          category: item.category,
-          tag: item.tag
-        });
-      } else {
-        map.set(id, {
-          id,
-          oldId: existing.oldId || item.oldId,
-          title: existing.title && !existing.title.startsWith('Vidyagram Batch (') ? existing.title : item.title || existing.title,
-          thumbnail: existing.thumbnail || item.thumbnail,
-          category: existing.category || item.category,
-          tag: existing.tag || item.tag
-        });
-      }
-    }
-  }
-  return Array.from(map.values());
-}
-
-function extractCourseArray(raw: unknown, depth = 0): UpstreamBatchItem[] {
-  if (depth > 5 || !raw) return [];
-  if (Array.isArray(raw)) {
-    return raw as UpstreamBatchItem[];
-  }
-  if (typeof raw === 'object') {
-    const obj = raw as Record<string, unknown>;
-    const candidateKeys = [
-      'courses',
-      'batches',
-      'data',
-      'list',
-      'my_courses',
-      'enrolledCourses',
-      'results',
-      'items'
-    ];
-    for (const key of candidateKeys) {
-      const val = obj[key];
-      if (!val) continue;
-      if (Array.isArray(val)) return val as UpstreamBatchItem[];
-      if (typeof val === 'object') {
-        const nested = extractCourseArray(val, depth + 1);
-        if (nested.length > 0) return nested;
-      }
-    }
-  }
-  return [];
-}
-
-function normalizeRawCourseItems(raw: unknown, reverseOldMap?: Map<string, string>): NormalizedBatch[] {
-  const arr = extractCourseArray(raw);
-
   const out: NormalizedBatch[] = [];
-  for (const item of arr) {
-    if (!item || typeof item !== 'object') continue;
-    const rec = item as UpstreamBatchItem & {
-      courseName?: string;
-      course_name?: string;
-      oldId?: string | number;
-      category?: string;
-      tag?: string;
-    };
-    const id = String(rec.id || rec._id || rec.courseId || rec.course_id || '').trim();
-    if (!id) continue;
-    const rawTitle = String(rec.name || rec.title || rec.courseName || rec.course_name || '').trim();
-    const title = rawTitle || `Vidyagram Batch (${id.slice(-6).toUpperCase()})`;
-    const rawThumb = String(rec.thumbnail || rec.image || rec.banner || '').trim();
-    const proxiedThumb = formatThumbForClient(rawThumb);
-    const oldId = rec.oldId ? String(rec.oldId).trim() : reverseOldMap?.get(id);
-    const category = rec.category ? String(rec.category).trim() : undefined;
-    const tag = rec.tag ? String(rec.tag).trim() : undefined;
-    out.push({
-      id,
-      ...(oldId ? { oldId } : {}),
-      title,
-      thumbnail: proxiedThumb,
-      ...(category ? { category } : {}),
-      ...(tag ? { tag } : {})
-    });
+
+  const pushList = (arr: unknown, defaultTag?: string) => {
+    if (!Array.isArray(arr)) return;
+    for (const rawItem of arr) {
+      if (!rawItem || typeof rawItem !== 'object') continue;
+      const norm = normalizeCourseObject(rawItem as Record<string, unknown>, defaultTag);
+      if (!norm || seen.has(norm.id)) continue;
+      seen.add(norm.id);
+      out.push(norm);
+    }
+  };
+
+  const inspectContainer = (obj: Record<string, unknown>) => {
+    pushList(obj.liveCourses, 'Live');
+    pushList(obj.recordedCourses, 'Recorded');
+    pushList(obj.freeCourses, 'Free');
+    pushList(obj.comboCourses, 'Combo');
+    pushList(obj.folderCourses, 'Course');
+    pushList(obj.activeCourses);
+    pushList(obj.upcomingCourses, 'Upcoming');
+    pushList(obj.expiredCourses);
+    pushList(obj.courses);
+    pushList(obj.batches);
+    pushList(obj.my_courses);
+  };
+
+  if (Array.isArray(raw)) {
+    for (const el of raw) {
+      if (!el || typeof el !== 'object') continue;
+      const obj = el as Record<string, unknown>;
+      if (
+        obj.liveCourses ||
+        obj.recordedCourses ||
+        obj.freeCourses ||
+        obj.comboCourses ||
+        obj.folderCourses ||
+        obj.activeCourses ||
+        obj.courses ||
+        obj.batches ||
+        obj.my_courses
+      ) {
+        inspectContainer(obj);
+      } else {
+        const norm = normalizeCourseObject(obj);
+        if (norm && !seen.has(norm.id)) {
+          seen.add(norm.id);
+          out.push(norm);
+        }
+      }
+    }
+    return out;
   }
+
+  if (raw && typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>;
+    if (Array.isArray(obj.data)) {
+      return extractMyCourses(obj.data);
+    }
+    const container = (obj.data && typeof obj.data === 'object' ? obj.data : obj) as Record<string, unknown>;
+    inspectContainer(container);
+  }
+
   return out;
 }
 
-function resolveSessionFromReq(req: Request): SessionRecord | null {
-  const sessionId = String(
-    req.headers['x-session-id'] ||
-      req.query.session_id ||
-      (req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>).sessionId : '') ||
-      ''
+function createUserSession(params: {
+  userData: Record<string, unknown>;
+  loginId: string;
+}): SessionRecord | null {
+  const { userData, loginId } = params;
+  const token = String(
+    userData.token || userData.accessToken || userData.access_token || ''
   ).trim();
-  if (!sessionId) return null;
-  return userStore.sessions[sessionId] || null;
-}
+  if (!token) return null;
 
-function resolveEffectiveUserId(req: Request): string {
-  const session = resolveSessionFromReq(req);
-  const candidate = String(
-    session?.userId || req.query.user_id || req.query.userId || ''
+  const jwtPayload = decodeJwtPayload(token);
+  const userId = String(
+    userData.user_id ||
+      userData.userId ||
+      userData._id ||
+      userData.id ||
+      jwtPayload?.user_id ||
+      jwtPayload?.userId ||
+      jwtPayload?._id ||
+      jwtPayload?.id ||
+      jwtPayload?.sub ||
+      loginId
   ).trim();
-  // Upstream Vidyagram folder/playback endpoints require a 24-char ObjectId userId;
-  // fall back to DEFAULT_USER_ID when the logged-in identifier is an email or mobile string.
-  if (candidate && /^[a-f0-9]{24}$/i.test(candidate)) {
-    return candidate;
+
+  const firstName = String(
+    userData.first_name ||
+      userData.firstName ||
+      userData.name ||
+      userData.fullName ||
+      loginId
+  ).trim();
+
+  // Purge older superseded sessions for the same Vidyagram account (single active web session)
+  for (const [oldSid, oldSess] of Object.entries(userStore.sessions)) {
+    if (oldSess.userId === userId) {
+      delete userStore.sessions[oldSid];
+      myCoursesCache.delete(oldSid);
+    }
   }
-  return DEFAULT_USER_ID;
+  clearUserCaches(userId);
+
+  const sessionId = crypto.randomUUID();
+  const nowIso = new Date().toISOString();
+  const enrolledIds = userStore.enrolledByUser[userId] || [];
+
+  const session: SessionRecord = {
+    sessionId,
+    userId,
+    loginId,
+    firstName,
+    token,
+    enrolledIds,
+    createdAt: nowIso
+  };
+  userStore.sessions[sessionId] = session;
+  saveUserStore();
+  return session;
 }
 
-async function fetchAllUpstreamBatches(): Promise<NormalizedBatch[]> {
-  const PAGE_LIMIT = 200;
-  const MAX_PAGES = 25;
+const classMetaCache = new Map<string, { title: string; ytUrl: string; directUrl: string; pdfUrl: string }>();
 
-  const [{ map: oldMap, courses: jsonCourses }] = await Promise.all([getUpstreamBatchesJson()]);
+// API: Connection status
+app.get('/api/auth/status', (_req: Request, res: Response) => {
+  return res.json({ connectedTo: VIDYAGRAM_SITE_URL });
+});
 
-  const reverseOldMap = new Map<string, string>();
-  for (const [oldId, newId] of oldMap.entries()) {
-    if (!reverseOldMap.has(newId)) {
-      reverseOldMap.set(newId, oldId);
-    }
+// API: Vidyagram ID & Password login via https://backend.vidyagramar.com/api/users/login
+// Password is NEVER stored or logged.
+app.post('/api/auth/login', async (req: Request, res: Response) => {
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+  const rawLoginId = String(body.loginId || body.email || body.mobile || body.userId || '').trim();
+  const password = String(body.password || '');
+
+  if (!rawLoginId || !password) {
+    return res.status(400).json({ success: false, msg: 'Vidyagram ID and password are required.' });
   }
 
-  const batchMap = new Map<string, NormalizedBatch>();
+  // Normalize 10-digit Indian phone numbers cleanly (matching vidyagram.online client)
+  const digitsOnly = rawLoginId.replace(/\D+/g, '');
+  const normalizedId = !rawLoginId.includes('@') && digitsOnly.length === 10
+    ? digitsOnly
+    : rawLoginId.includes('@')
+    ? rawLoginId.toLowerCase()
+    : rawLoginId;
 
-  for (let page = 1; page <= MAX_PAGES; page++) {
-    const offset = (page - 1) * PAGE_LIMIT;
-    const params = new URLSearchParams({
-      page: String(page),
-      limit: String(PAGE_LIMIT),
-      offset: String(offset),
-      all: '1'
-    });
-
-    const url = `${UPSTREAM_BASE}/batches.php?${params.toString()}`;
-
-    const phpRes = await fetch(url, { headers: UPSTREAM_HEADERS });
-    if (!phpRes.ok) {
-      if (page === 1) {
-        throw new Error(`Upstream batches.php returned ${phpRes.status}`);
-      }
-      break;
-    }
-
-    const json = (await phpRes.json()) as
-      | UpstreamBatchItem[]
-      | {
-          state?: number;
-          msg?: string;
-          total?: number;
-          totalCount?: number;
-          totalPages?: number;
-          hasMore?: boolean;
-          has_more?: boolean;
-          nextPage?: number | null;
-          data?: UpstreamBatchItem[] | { courses?: UpstreamBatchItem[]; batches?: UpstreamBatchItem[]; list?: UpstreamBatchItem[] };
-          courses?: UpstreamBatchItem[];
-          batches?: UpstreamBatchItem[];
-          results?: UpstreamBatchItem[];
-        };
-
-    const rawItems: UpstreamBatchItem[] = Array.isArray(json)
-      ? json
-      : Array.isArray(json.data)
-      ? json.data
-      : Array.isArray(json.data?.courses)
-      ? json.data.courses
-      : Array.isArray(json.data?.batches)
-      ? json.data.batches
-      : Array.isArray(json.data?.list)
-      ? json.data.list
-      : Array.isArray(json.courses)
-      ? json.courses
-      : Array.isArray(json.batches)
-      ? json.batches
-      : Array.isArray(json.results)
-      ? json.results
-      : [];
-
-    if (rawItems.length === 0) {
-      break;
-    }
-
-    let addedThisPage = 0;
-    for (const item of rawItems) {
-      if (!item || typeof item !== 'object') continue;
-      const id = String(item.id || item._id || item.courseId || item.course_id || '').trim();
-      if (!id) continue;
-
-      const rawTitle = String(item.name || item.title || '').trim();
-      const title = rawTitle || `Vidyagram Batch (${id.slice(-6).toUpperCase()})`;
-      const rawThumb = String(item.thumbnail || item.image || item.banner || '').trim();
-
-      if (!batchMap.has(id)) {
-        batchMap.set(id, {
-          id,
-          oldId: reverseOldMap.get(id),
-          title,
-          thumbnail: wrapImgProxy(rawThumb)
-        });
-        addedThisPage++;
-      }
-    }
-
-    // Stop if upstream returned no new batches (e.g., endpoint ignores pagination and repeats page 1)
-    if (addedThisPage === 0) {
-      break;
-    }
-
-    if (!Array.isArray(json)) {
-      const total = Number(json.total ?? json.totalCount ?? 0);
-      const totalPages = Number(json.totalPages ?? 0);
-      const explicitHasMore = json.hasMore ?? json.has_more;
-
-      if (explicitHasMore === false) break;
-      if (totalPages > 0 && page >= totalPages) break;
-      if (total > 0 && batchMap.size >= total) break;
-      if (explicitHasMore !== true && !json.nextPage && rawItems.length < PAGE_LIMIT) {
-        break;
-      }
-    } else if (rawItems.length < PAGE_LIMIT) {
-      break;
-    }
-  }
-
-  // Merge any additional public courses listed in batches.json not already present from batches.php
-  for (const c of jsonCourses) {
-    const resolvedId = String(c.newId || c.oldId || '').trim();
-    const title = String(c.title || '').trim();
-    if (!resolvedId || !/^[a-f0-9]{24}$/i.test(resolvedId) || !title) continue;
-    if (batchMap.has(resolvedId)) continue;
-
-    batchMap.set(resolvedId, {
-      id: resolvedId,
-      oldId: c.oldId ? String(c.oldId).trim() : undefined,
-      title,
-      thumbnail: wrapImgProxy(c.thumbnail)
-    });
-  }
-
-  return Array.from(batchMap.values());
-}
-
-async function fetchUserSpecificBatches(userId: string, token?: string): Promise<NormalizedBatch[]> {
-  if (!userId || userId === DEFAULT_USER_ID) return [];
   try {
-    const oldMap = await getOldToNewCourseMap();
-    const reverseOldMap = new Map<string, string>();
-    for (const [oldId, newId] of oldMap.entries()) {
-      if (!reverseOldMap.has(newId)) reverseOldMap.set(newId, oldId);
-    }
-    const headers: Record<string, string> = { ...UPSTREAM_HEADERS };
-    const params = new URLSearchParams({
-      userId,
-      user_id: userId,
-      page: '1',
-      limit: '200',
-      all: '1'
-    });
-    if (token) {
-      params.set('token', token);
-      headers.Authorization = `Bearer ${token}`;
-    }
-    const res = await fetch(`${UPSTREAM_BASE}/batches.php?${params.toString()}`, { headers });
-    if (!res.ok) return [];
-    const json = await res.json();
-    return normalizeRawCourseItems(json, reverseOldMap);
-  } catch {
-    return [];
-  }
-}
-
-// API: Live Batches list directly from upstream server (persisted to public/batches.json on add/update)
-app.get(['/api/batches', '/batches.json'], async (req: Request, res: Response) => {
-  const publicCacheKey = 'live_batches_public';
-  const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
-  const session = resolveSessionFromReq(req);
-  const requestedUserId = String(session?.userId || req.query.user_id || '').trim();
-
-  const fileMtime = getPublicBatchesMtime();
-  const cached = cache.get(publicCacheKey);
-  const cacheStillFresh =
-    !forceRefresh &&
-    cached &&
-    Date.now() - cached.time < CACHE_TTL &&
-    fileMtime <= lastPublicBatchesMtime;
-
-  let publicList: NormalizedBatch[] = [];
-  if (cacheStillFresh) {
-    publicList = (cached.data as { new: NormalizedBatch[] }).new || [];
-  } else {
-    try {
-      const upstreamList = await fetchAllUpstreamBatches();
-      if (upstreamList.length > 0) {
-        publicList = upsertBatchesInPublicFile(upstreamList, { pruneObsoleteSeed: true });
-        cache.set(publicCacheKey, { time: Date.now(), data: { new: publicList, old: [], total: publicList.length } });
-      } else {
-        publicList = readPublicBatchesFile().newList.map(formatBatchForClient);
-      }
-    } catch (err: unknown) {
-      const error = err as Error;
-      console.warn('Upstream batches fetch failed, falling back to public/batches.json:', error.message);
-
-      publicList = readPublicBatchesFile().newList.map(formatBatchForClient);
-
-      if (publicList.length === 0 && fs.existsSync(CATALOG_CACHE_FILE)) {
-        try {
-          const cachedDisk = JSON.parse(fs.readFileSync(CATALOG_CACHE_FILE, 'utf8')) as { new?: NormalizedBatch[] };
-          if (Array.isArray(cachedDisk.new) && cachedDisk.new.length > 0) {
-            publicList = cachedDisk.new.map(formatBatchForClient);
-          }
-        } catch {}
-      }
-
-      if (publicList.length === 0) {
-        return res.status(500).json({ error: 'Failed to fetch batches', message: error.message });
-      }
-    }
-  }
-
-  // Additively merge any synced account batches without ever filtering out public batches
-  let userBatches: NormalizedBatch[] = [];
-  let userEnrolledIds: string[] = [];
-  if (requestedUserId) {
-    const inferredEmail = requestedUserId.includes('@') ? requestedUserId : session?.email;
-    const accountKey = getAccountKey(requestedUserId, session?.mobile, inferredEmail);
-    const account = findAccountRecord({
-      accountKey,
-      userId: requestedUserId,
-      mobile: session?.mobile,
-      email: inferredEmail
-    });
-    const publicIdSet = new Set(publicList.map((b) => String(b.id)));
-    const liveUserBatches = await fetchUserSpecificBatches(requestedUserId, session?.token || account?.token);
-    const isFilteredUserList =
-      liveUserBatches.length > 0 && publicList.length > 0 && liveUserBatches.length < publicList.length;
-    const discoveredAccountBatches = isFilteredUserList
-      ? liveUserBatches
-      : liveUserBatches.filter((b) => !publicIdSet.has(String(b.id)));
-
-    userBatches = mergeBatches(account?.syncedBatches, discoveredAccountBatches);
-    userEnrolledIds = mergeUniqueIds(
-      account?.enrolledIds,
-      discoveredAccountBatches.map((b) => b.id)
+    const upstream = await fetchWith503Retry(
+      `${VIDYAGRAM_API_BASE}/users/login`,
+      {
+        method: 'POST',
+        headers: {
+          ...UPSTREAM_HEADERS,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          email: normalizedId,
+          password,
+          logged_in_via: 'web',
+          customer_id: VIDYAGRAM_CUSTOMER_ID
+        })
+      },
+      { timeoutMs: 12000, maxRetries: 3, label: 'vidyagram/login', logTextBody: false }
     );
 
-    if (userBatches.length > 0) {
-      publicList = upsertBatchesInPublicFile(userBatches);
+    if (upstream.status === 503) {
+      const retryAfter = upstream.headers.get('retry-after');
+      if (retryAfter) res.setHeader('Retry-After', retryAfter);
+      return res.status(503).json({
+        success: false,
+        msg: 'Vidyagram server returned 503 (Service Temporarily Unavailable). Please wait a moment and try again.'
+      });
     }
-    if (account && discoveredAccountBatches.length > 0) {
-      account.syncedBatches = userBatches;
-      account.enrolledIds = userEnrolledIds;
-      account.updatedAt = new Date().toISOString();
-      saveUserStore();
-    }
-  }
 
-  const merged = mergeBatches(publicList, userBatches).map(formatBatchForClient);
-  return res.json({
-    new: merged,
-    old: [],
-    total: merged.length,
-    ...(requestedUserId
-      ? {
-          userBatches: userBatches.map(formatBatchForClient),
-          enrolledIds: userEnrolledIds
-        }
-      : {})
-  });
-});
-
-// API: Add or update batches and persist directly into public/batches.json
-app.post('/api/batches', (req: Request, res: Response) => {
-  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-  const rawList: Array<Record<string, unknown>> = Array.isArray(body.batches)
-    ? (body.batches as Array<Record<string, unknown>>)
-    : Array.isArray(body.new)
-    ? (body.new as Array<Record<string, unknown>>)
-    : body.batch && typeof body.batch === 'object'
-    ? [body.batch as Record<string, unknown>]
-    : [body];
-
-  const existingBefore = new Set(readPublicBatchesFile().newList.map((b) => b.id));
-  const incoming: NormalizedBatch[] = [];
-
-  for (const item of rawList) {
-    if (!item || typeof item !== 'object') continue;
-    const rawTitle = String(item.title ?? item.name ?? '').trim();
-    if (!rawTitle) continue;
-    const rawId = String(item.id ?? item._id ?? item.courseId ?? item.course_id ?? '').trim();
-    const id = rawId || crypto.randomBytes(12).toString('hex');
-    const oldId = item.oldId ? String(item.oldId).trim() : undefined;
-    const thumbnail = String(item.thumbnail ?? item.image ?? item.banner ?? '').trim();
-    const category = item.category ? String(item.category).trim() : undefined;
-    const tag = item.tag ? String(item.tag).trim() : undefined;
-    incoming.push({ id, oldId, title: rawTitle, thumbnail, category, tag });
-  }
-
-  if (incoming.length === 0) {
-    return res.status(400).json({ success: false, error: 'Batch title is required' });
-  }
-
-  const fromClientCache = Boolean(body.fromClientCache || body.preserveOrder);
-  const persisted = upsertBatchesInPublicFile(incoming, {
-    markCustomEdit: !fromClientCache,
-    prependNew: !fromClientCache
-  });
-  const savedItems = incoming.map((inc) => persisted.find((p) => p.id === inc.id) || formatBatchForClient(inc));
-  const anyCreated = incoming.some((inc) => !existingBefore.has(inc.id));
-
-  return res.status(anyCreated ? 201 : 200).json({
-    success: true,
-    created: anyCreated,
-    updated: incoming.some((inc) => existingBefore.has(inc.id)),
-    batch: savedItems[0],
-    batches: savedItems,
-    total: persisted.length
-  });
-});
-
-app.route('/api/batches/:id').put((req: Request, res: Response) => {
-  const targetId = String(req.params.id || '').trim();
-  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-  const { newList } = readPublicBatchesFile();
-  const existing = newList.find((b) => b.id === targetId || b.oldId === targetId);
-
-  const nextTitle = String(body.title ?? body.name ?? existing?.title ?? '').trim();
-  if (!targetId || !nextTitle) {
-    return res.status(400).json({ success: false, error: 'Valid batch id and title are required' });
-  }
-
-  const updatedBatch: NormalizedBatch = {
-    id: existing ? existing.id : targetId,
-    oldId: body.oldId !== undefined ? String(body.oldId).trim() || undefined : existing?.oldId,
-    title: nextTitle,
-    thumbnail:
-      body.thumbnail !== undefined || body.image !== undefined || body.banner !== undefined
-        ? String(body.thumbnail ?? body.image ?? body.banner ?? '').trim()
-        : existing?.thumbnail || '',
-    category: body.category !== undefined ? String(body.category).trim() || undefined : existing?.category,
-    tag: body.tag !== undefined ? String(body.tag).trim() || undefined : existing?.tag
-  };
-
-  const persisted = upsertBatchesInPublicFile([updatedBatch], { markCustomEdit: true });
-  const saved = persisted.find((p) => p.id === updatedBatch.id) || formatBatchForClient(updatedBatch);
-  return res.json({ success: true, updated: Boolean(existing), batch: saved, total: persisted.length });
-}).patch((req: Request, res: Response) => {
-  const targetId = String(req.params.id || '').trim();
-  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-  const { newList } = readPublicBatchesFile();
-  const existing = newList.find((b) => b.id === targetId || b.oldId === targetId);
-
-  if (!existing) {
-    return res.status(404).json({ success: false, error: 'Batch not found' });
-  }
-
-  const nextTitle = String(body.title ?? body.name ?? existing.title).trim();
-  if (!nextTitle) {
-    return res.status(400).json({ success: false, error: 'Batch title cannot be empty' });
-  }
-
-  const updatedBatch: NormalizedBatch = {
-    id: existing.id,
-    oldId: body.oldId !== undefined ? String(body.oldId).trim() || undefined : existing.oldId,
-    title: nextTitle,
-    thumbnail:
-      body.thumbnail !== undefined || body.image !== undefined || body.banner !== undefined
-        ? String(body.thumbnail ?? body.image ?? body.banner ?? '').trim()
-        : existing.thumbnail,
-    category: body.category !== undefined ? String(body.category).trim() || undefined : existing.category,
-    tag: body.tag !== undefined ? String(body.tag).trim() || undefined : existing.tag
-  };
-
-  const persisted = upsertBatchesInPublicFile([updatedBatch], { markCustomEdit: true });
-  const saved = persisted.find((p) => p.id === updatedBatch.id) || formatBatchForClient(updatedBatch);
-  return res.json({ success: true, updated: true, batch: saved, total: persisted.length });
-});
-
-// API: Send OTP via Vidyagram auth.php
-app.all('/api/auth/send_otp', async (req: Request, res: Response) => {
-  const mobile = String(req.query.mobile || req.body?.mobile || '').replace(/\D+/g, '').trim();
-  if (!mobile || mobile.length < 10) {
-    return res.status(400).json({ success: false, msg: 'Valid mobile number is required' });
-  }
-
-  try {
-    const upstream = await fetch(
-      `${UPSTREAM_BASE}/auth.php?action=send_otp&mobile=${encodeURIComponent(mobile)}`,
-      { headers: UPSTREAM_HEADERS }
-    );
-    const data = (await upstream.json().catch(() => ({}))) as Record<string, unknown>;
-    return res.status(upstream.ok ? 200 : upstream.status).json(data);
-  } catch (err: unknown) {
-    const error = err as Error;
-    return res.status(502).json({ success: false, msg: error.message || 'Failed to send OTP' });
-  }
-});
-
-// API: Verify Login via Vidyagram auth.php & persist/sync user batches
-app.all('/api/auth/verify_login', async (req: Request, res: Response) => {
-  const mobile = String(req.query.mobile || req.body?.mobile || '').replace(/\D+/g, '').trim();
-  const otp = String(req.query.otp || req.body?.otp || '').trim();
-  const localEnrolledIds = Array.isArray(req.body?.localEnrolledIds)
-    ? (req.body.localEnrolledIds as Array<string | number>)
-    : [];
-
-  if (!mobile || !otp) {
-    return res.status(400).json({ success: false, msg: 'Mobile number and OTP are required' });
-  }
-
-  try {
-    const url = `${UPSTREAM_BASE}/auth.php?action=verify_login&mobile=${encodeURIComponent(mobile)}&otp=${encodeURIComponent(otp)}&logged_in_via=web`;
-    const upstream = await fetch(url, { headers: UPSTREAM_HEADERS });
-    const payload = (await upstream.json().catch(() => ({}))) as {
-      token?: string;
-      user_id?: string;
+    const json = (await upstream.json().catch(() => null)) as {
+      state?: number;
+      msg?: string;
+      message?: string;
       error?: string;
-      login_response?: {
-        data?: {
-          state?: number;
-          msg?: string;
-          data?: {
-            token?: string;
-            user_id?: string;
-            first_name?: string;
-          } | null;
-        };
-      };
-      my_courses_response?: {
-        data?: unknown;
-      };
-    };
+      data?: Record<string, unknown> | null;
+    } | null;
 
-    const loginInner = payload?.login_response?.data?.data || {};
-    const token = String(loginInner.token || payload.token || '').trim();
-    const userId = String(loginInner.user_id || payload.user_id || '').trim();
-    const firstName = String(loginInner.first_name || '').trim();
-
-    if (!upstream.ok || (!token && !userId)) {
-      const msg =
-        payload?.login_response?.data?.msg ||
-        payload?.error ||
-        'OTP verification failed';
-      return res.status(upstream.ok ? 401 : upstream.status).json({ success: false, msg, raw: payload });
+    if (!json) {
+      return res.status(502).json({
+        success: false,
+        msg: `Vidyagram returned an unexpected response (${upstream.status}).`
+      });
     }
 
-    const oldMap = await getOldToNewCourseMap();
-    const reverseOldMap = new Map<string, string>();
-    for (const [oldId, newId] of oldMap.entries()) {
-      if (!reverseOldMap.has(newId)) reverseOldMap.set(newId, oldId);
+    const innerData = (json.data && typeof json.data === 'object' ? json.data : null) as Record<string, unknown> | null;
+
+    // Handle 2FA OTP challenge if account requires OTP after password
+    if (innerData?.requiresOtp && innerData?.preAuthToken) {
+      return res.status(200).json({
+        success: false,
+        requiresOtp: true,
+        preAuthToken: String(innerData.preAuthToken),
+        msg: json.msg || 'Enter the 4-digit OTP sent to your registered mobile.'
+      });
     }
 
-    // Ensure full catalog remains intact with any synced user batches merged in & persisted to public/batches.json
-    let publicCatalog: NormalizedBatch[] = [];
-    try {
-      publicCatalog = await fetchAllUpstreamBatches();
-    } catch {
-      publicCatalog = readPublicBatchesFile().newList.map(formatBatchForClient);
+    const stateNum = Number(json.state ?? upstream.status);
+    if (!upstream.ok || stateNum !== 200 || !innerData) {
+      return res.status(upstream.status === 401 || stateNum === 401 ? 401 : 400).json({
+        success: false,
+        msg: json.msg || json.message || json.error || 'Invalid Vidyagram ID or password.'
+      });
     }
-    const publicIdSet = new Set(publicCatalog.map((b) => String(b.id)));
 
-    // Extract courses from my_courses_response + genuinely user-scoped batches from batches.php
-    const myCoursesNormalized = normalizeRawCourseItems(payload?.my_courses_response, reverseOldMap);
-    const liveUserBatches = await fetchUserSpecificBatches(userId, token);
-    const isFilteredLiveList =
-      liveUserBatches.length > 0 && publicCatalog.length > 0 && liveUserBatches.length < publicCatalog.length;
-    const discoveredFromBatchesPhp = isFilteredLiveList
-      ? liveUserBatches
-      : liveUserBatches.filter((b) => !publicIdSet.has(String(b.id)));
-    const newlySyncedBatches = mergeBatches(myCoursesNormalized, discoveredFromBatchesPhp);
-
-    const accountKey = getAccountKey(userId, mobile);
-    const existingAccount = userStore.accounts[accountKey];
-
-    const syncedBatchIds = newlySyncedBatches.map((b) => b.id);
-    const mergedEnrolledIds = mergeUniqueIds(
-      existingAccount?.enrolledIds,
-      syncedBatchIds,
-      localEnrolledIds
-    );
-    const mergedSyncedBatches = mergeBatches(existingAccount?.syncedBatches, newlySyncedBatches);
-
-    const nowIso = new Date().toISOString();
-    userStore.accounts[accountKey] = {
-      accountKey,
-      userId,
-      mobile,
-      firstName: firstName || existingAccount?.firstName || '',
-      token: token || existingAccount?.token || '',
-      enrolledIds: mergedEnrolledIds,
-      syncedBatches: mergedSyncedBatches,
-      updatedAt: nowIso
-    };
-
-    const sessionId = crypto.randomUUID();
-    const session: SessionRecord = {
-      sessionId,
-      accountKey,
-      userId,
-      mobile,
-      firstName: userStore.accounts[accountKey].firstName,
-      token: userStore.accounts[accountKey].token,
-      createdAt: nowIso
-    };
-    userStore.sessions[sessionId] = session;
-    saveUserStore();
-
-    const toPersist = mergeBatches(publicCatalog, mergedSyncedBatches);
-    const persistedCatalog = toPersist.length > 0
-      ? upsertBatchesInPublicFile(toPersist, { pruneObsoleteSeed: publicCatalog.length > 0 })
-      : readPublicBatchesFile().newList.map(formatBatchForClient);
-    const fullCatalog = mergeBatches(persistedCatalog, mergedSyncedBatches).map(formatBatchForClient);
+    const session = createUserSession({ userData: innerData, loginId: normalizedId });
+    if (!session) {
+      return res.status(502).json({
+        success: false,
+        msg: 'Vidyagram login succeeded but no auth token was returned.'
+      });
+    }
 
     return res.json({
       success: true,
       session: {
         sessionId: session.sessionId,
         userId: session.userId,
-        mobile: session.mobile,
+        loginId: session.loginId,
         firstName: session.firstName,
-        token: session.token,
-        syncedAt: nowIso
+        syncedAt: session.createdAt
       },
-      enrolledIds: mergedEnrolledIds,
-      syncedBatches: mergedSyncedBatches,
-      catalogBatches: fullCatalog
+      enrolledIds: session.enrolledIds
     });
   } catch (err: unknown) {
     const error = err as Error;
-    return res.status(502).json({ success: false, msg: error.message || 'Login verification failed' });
+    return res.status(502).json({
+      success: false,
+      msg: error.message || 'Could not reach Vidyagram login server.'
+    });
   }
 });
 
-// API: Restore current session & synced user batches
+// API: Complete 2FA OTP if Vidyagram requested it after password login
+app.post('/api/auth/verify_otp', async (req: Request, res: Response) => {
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+  const otp = String(body.otp || '').trim();
+  const preAuthToken = String(body.preAuthToken || '').trim();
+  const loginId = String(body.loginId || '').trim();
+
+  if (!otp || !preAuthToken) {
+    return res.status(400).json({ success: false, msg: 'OTP and pre-auth token are required.' });
+  }
+
+  try {
+    const upstream = await fetchWith503Retry(
+      `${VIDYAGRAM_API_BASE}/users/verify-login-otp`,
+      {
+        method: 'POST',
+        headers: {
+          ...UPSTREAM_HEADERS,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ otp, preAuthToken })
+      },
+      { timeoutMs: 12000, maxRetries: 3, label: 'vidyagram/verify_otp', logTextBody: false }
+    );
+
+    if (upstream.status === 503) {
+      return res.status(503).json({
+        success: false,
+        msg: 'Vidyagram server returned 503 (Service Temporarily Unavailable). Please try again in a moment.'
+      });
+    }
+
+    const json = (await upstream.json().catch(() => null)) as {
+      state?: number;
+      msg?: string;
+      data?: Record<string, unknown> | null;
+    } | null;
+
+    if (!upstream.ok || !json?.data) {
+      return res.status(401).json({
+        success: false,
+        msg: json?.msg || 'Wrong OTP. Please try again.'
+      });
+    }
+
+    const session = createUserSession({ userData: json.data, loginId: loginId || 'Vidyagram User' });
+    if (!session) {
+      return res.status(502).json({ success: false, msg: 'OTP verified but no auth token was returned.' });
+    }
+
+    return res.json({
+      success: true,
+      session: {
+        sessionId: session.sessionId,
+        userId: session.userId,
+        loginId: session.loginId,
+        firstName: session.firstName,
+        syncedAt: session.createdAt
+      },
+      enrolledIds: session.enrolledIds
+    });
+  } catch (err: unknown) {
+    const error = err as Error;
+    return res.status(502).json({ success: false, msg: error.message || 'Failed to verify OTP.' });
+  }
+});
+
+// API: Keep user logged in across reloads until explicit Logout or upstream session termination
 app.get('/api/auth/session', async (req: Request, res: Response) => {
   const session = resolveSessionFromReq(req);
   if (!session) {
-    return res.status(401).json({ success: false, authenticated: false });
+    return res.status(401).json({ success: false, authenticated: false, sessionExpired: true });
   }
 
-  const account = userStore.accounts[session.accountKey];
-  const publicCatalog = readPublicBatchesFile().newList;
-  const publicIdSet = new Set(publicCatalog.map((b) => String(b.id)));
-
-  const liveUserBatches = await fetchUserSpecificBatches(session.userId, session.token || account?.token);
-  const isFilteredLiveList =
-    liveUserBatches.length > 0 && publicCatalog.length > 0 && liveUserBatches.length < publicCatalog.length;
-  const discoveredAccountBatches = isFilteredLiveList
-    ? liveUserBatches
-    : liveUserBatches.filter((b) => !publicIdSet.has(String(b.id)));
-
-  const mergedSyncedBatches = mergeBatches(account?.syncedBatches, discoveredAccountBatches);
-  const mergedEnrolledIds = mergeUniqueIds(
-    account?.enrolledIds,
-    discoveredAccountBatches.map((b) => b.id)
-  );
-
-  if (mergedSyncedBatches.length > 0) {
-    upsertBatchesInPublicFile(mergedSyncedBatches);
+  const valid = await refreshSessionTokenIfNeeded(session);
+  if (!valid) {
+    return res.status(401).json({
+      success: false,
+      authenticated: false,
+      sessionExpired: true,
+      msg: 'Your Vidyagram session has expired or been terminated. Please sign in again.'
+    });
   }
 
-  if (account && discoveredAccountBatches.length > 0) {
-    account.enrolledIds = mergedEnrolledIds;
-    account.syncedBatches = mergedSyncedBatches;
-    account.updatedAt = new Date().toISOString();
-    saveUserStore();
+  // Verify live session validity against Vidyagram and prime myCoursesCache
+  try {
+    const checkRes = await fetchVidyagramWith401Retry(
+      session,
+      `${VIDYAGRAM_API_BASE}/courses/my-courses`,
+      (headers) => ({
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId: session.userId })
+      }),
+      { timeoutMs: 10000, maxRetries: 1, label: 'vidyagram/session_check', logTextBody: false }
+    );
+    const checkJson = await checkRes.json().catch(() => null);
+    if (isUpstreamUnauthorized(checkRes.status, checkJson as { state?: unknown; msg?: string; message?: string } | null)) {
+      invalidateSession(session);
+      const msg =
+        (checkJson as { msg?: string; message?: string } | null)?.msg ||
+        (checkJson as { msg?: string; message?: string } | null)?.message ||
+        'Session has been terminated. Please login again.';
+      return res.status(401).json({
+        success: false,
+        authenticated: false,
+        sessionExpired: true,
+        msg
+      });
+    }
+    if (checkRes.ok && checkJson) {
+      const batches = extractMyCourses(checkJson);
+      myCoursesCache.set(session.sessionId, { batches, fetchedAt: Date.now() });
+    }
+  } catch {
+    // Transient network error — keep session alive so user isn't kicked out unnecessarily
   }
 
   return res.json({
@@ -1398,406 +780,595 @@ app.get('/api/auth/session', async (req: Request, res: Response) => {
     session: {
       sessionId: session.sessionId,
       userId: session.userId,
-      mobile: session.mobile,
-      email: session.email || account?.email || '',
+      loginId: session.loginId,
       firstName: session.firstName,
-      token: session.token,
-      syncedAt: account?.updatedAt || session.createdAt
+      syncedAt: session.createdAt
     },
-    enrolledIds: mergedEnrolledIds,
-    syncedBatches: mergedSyncedBatches.map(formatBatchForClient)
+    enrolledIds: userStore.enrolledByUser[session.userId] || session.enrolledIds || []
   });
 });
 
-// API: Logout (ends session token ONLY; preserves persisted user account batches & public catalog)
-app.post('/api/auth/logout', (req: Request, res: Response) => {
+// API: Logout
+app.post('/api/auth/logout', async (req: Request, res: Response) => {
   const session = resolveSessionFromReq(req);
   if (session) {
-    delete userStore.sessions[session.sessionId];
-    saveUserStore();
+    if (session.token) {
+      fetchWithTimeout(
+        `${VIDYAGRAM_API_BASE}/users/logout`,
+        { method: 'POST', headers: buildAuthHeaders(session) },
+        5000
+      ).catch(() => {});
+    }
+    invalidateSession(session);
   }
   return res.json({ success: true });
 });
 
-// API: Email / ID & Password login with immediate full batch fetch & public/batches.json persistence
-app.post('/api/auth/password_login', async (req: Request, res: Response) => {
-  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-  const rawLoginId = String(body.loginId || body.userId || body.email || body.mobile || '').trim();
-  const rawPassword = String(body.password || '').trim();
-  if (!rawLoginId || !rawPassword) {
-    return res.status(400).json({ success: false, msg: 'User ID (or Mobile/Email) and Password are required.' });
-  }
-
-  const looksLikePhone = /^\+?[\d\s-]{10,}$/.test(rawLoginId);
-  const effectiveMobile = String(body.mobile || (looksLikePhone ? rawLoginId.replace(/\D+/g, '') : '')).trim();
-  const effectiveEmail = String(
-    body.email || (rawLoginId.includes('@') ? rawLoginId.toLowerCase() : '')
-  ).trim();
-  const effectiveUserId = String(
-    body.userId || (looksLikePhone ? effectiveMobile : effectiveEmail || rawLoginId)
-  ).trim();
-  const derivedName = String(
-    body.firstName ||
-      (looksLikePhone
-        ? ''
-        : effectiveEmail
-        ? effectiveEmail.split('@')[0]
-        : effectiveUserId)
-  ).trim();
-
-  const localEnrolledIds = Array.isArray(body.localEnrolledIds)
-    ? (body.localEnrolledIds as Array<string | number>)
-    : [];
-  const localBatches = normalizeRawCourseItems(body.localBatches);
-
-  try {
-    const existingMatched = findAccountRecord({
-      accountKey: getAccountKey(effectiveUserId, effectiveMobile, effectiveEmail),
-      userId: effectiveUserId,
-      mobile: effectiveMobile,
-      email: effectiveEmail
-    });
-    const accountKey =
-      existingMatched?.accountKey || getAccountKey(effectiveUserId, effectiveMobile, effectiveEmail);
-
-    let publicCatalog: NormalizedBatch[] = [];
-    try {
-      publicCatalog = await fetchAllUpstreamBatches();
-    } catch {
-      publicCatalog = readPublicBatchesFile().newList.map(formatBatchForClient);
-    }
-
-    const publicIdSet = new Set(publicCatalog.map((b) => String(b.id)));
-    const liveUserBatches = await fetchUserSpecificBatches(
-      effectiveUserId,
-      existingMatched?.token || undefined
-    );
-    const isFilteredUserList =
-      liveUserBatches.length > 0 && publicCatalog.length > 0 && liveUserBatches.length < publicCatalog.length;
-    const discoveredAccountBatches = isFilteredUserList
-      ? liveUserBatches
-      : liveUserBatches.filter((b) => !publicIdSet.has(String(b.id)));
-
-    const mergedEnrolledIds = mergeUniqueIds(
-      existingMatched?.enrolledIds,
-      discoveredAccountBatches.map((b) => b.id),
-      localEnrolledIds
-    );
-    const mergedSyncedBatches = mergeBatches(
-      existingMatched?.syncedBatches,
-      discoveredAccountBatches,
-      localBatches
-    );
-
-    const nowIso = new Date().toISOString();
-    const updatedAccount: UserAccountRecord = {
-      accountKey,
-      userId: existingMatched?.userId || effectiveUserId,
-      mobile: existingMatched?.mobile || effectiveMobile,
-      email: effectiveEmail || existingMatched?.email || '',
-      firstName: derivedName || existingMatched?.firstName || '',
-      token: existingMatched?.token || '',
-      enrolledIds: mergedEnrolledIds,
-      syncedBatches: mergedSyncedBatches,
-      updatedAt: nowIso
-    };
-    userStore.accounts[accountKey] = updatedAccount;
-
-    const sessionId = crypto.randomUUID();
-    const session: SessionRecord = {
-      sessionId,
-      accountKey,
-      userId: updatedAccount.userId,
-      mobile: updatedAccount.mobile,
-      email: updatedAccount.email,
-      firstName: updatedAccount.firstName,
-      token: updatedAccount.token,
-      createdAt: nowIso
-    };
-    userStore.sessions[sessionId] = session;
-    saveUserStore();
-
-    const toPersist = mergeBatches(publicCatalog, mergedSyncedBatches);
-    const persistedCatalog =
-      toPersist.length > 0
-        ? upsertBatchesInPublicFile(toPersist, { pruneObsoleteSeed: publicCatalog.length > 0 })
-        : readPublicBatchesFile().newList.map(formatBatchForClient);
-    const fullCatalog = mergeBatches(persistedCatalog, mergedSyncedBatches).map(formatBatchForClient);
-
-    return res.json({
-      success: true,
-      session: {
-        sessionId: session.sessionId,
-        userId: session.userId,
-        mobile: session.mobile,
-        email: session.email,
-        firstName: session.firstName,
-        token: session.token,
-        syncedAt: nowIso
-      },
-      enrolledIds: mergedEnrolledIds,
-      syncedBatches: mergedSyncedBatches.map(formatBatchForClient),
-      catalogBatches: fullCatalog
-    });
-  } catch (err: unknown) {
-    const error = err as Error;
-    return res.status(500).json({ success: false, msg: error.message || 'Password login failed' });
-  }
-});
-
-// API: Sync enrolled/saved batches for logged-in user across reloads & login cycles
+// API: Save user's own bookmarked batch IDs
 app.all('/api/user/sync', (req: Request, res: Response) => {
   const session = resolveSessionFromReq(req);
-  const rawUserId = String(session?.userId || req.query.user_id || req.body?.userId || '').trim();
-  const rawMobile = String(session?.mobile || req.query.mobile || req.body?.mobile || '').trim();
-  const rawEmail = String(
-    session?.email || req.query.email || req.body?.email || (rawUserId.includes('@') ? rawUserId : '')
-  )
-    .trim()
-    .toLowerCase();
-  const matched = findAccountRecord({
-    accountKey: session?.accountKey || getAccountKey(rawUserId, rawMobile, rawEmail),
-    userId: rawUserId,
-    mobile: rawMobile,
-    email: rawEmail
-  });
-  const accountKey = matched?.accountKey || session?.accountKey || getAccountKey(rawUserId, rawMobile, rawEmail);
-
-  if (!accountKey) {
-    return res.status(401).json({ success: false, msg: 'Active session or account identifier required' });
+  if (!session) {
+    return res.status(401).json({ success: false, msg: 'Login required.' });
   }
 
-  const rawFirstName = String(req.body?.firstName || session?.firstName || '').trim();
-  const existing: UserAccountRecord = matched || {
-    accountKey,
-    userId: rawUserId,
-    mobile: rawMobile,
-    email: rawEmail,
-    firstName: rawFirstName,
-    token: session?.token || '',
-    enrolledIds: [],
-    syncedBatches: [],
-    updatedAt: new Date().toISOString()
-  };
-
   if (req.method === 'POST') {
-    const incomingEnrolled = Array.isArray(req.body?.enrolledIds)
-      ? (req.body.enrolledIds as Array<string | number>)
+    const incoming = Array.isArray(req.body?.enrolledIds)
+      ? (req.body.enrolledIds as Array<string | number>).map((x) => String(x).trim()).filter(Boolean)
       : [];
-    const replaceEnrolled = Boolean(req.body?.replaceEnrolled);
-    const incomingBatches = normalizeRawCourseItems(req.body?.batches);
-
-    if (rawFirstName && !existing.firstName) {
-      existing.firstName = rawFirstName;
-    }
-    if (rawEmail && !existing.email) {
-      existing.email = rawEmail;
-    }
-    existing.enrolledIds = replaceEnrolled
-      ? mergeUniqueIds(incomingEnrolled)
-      : mergeUniqueIds(existing.enrolledIds, incomingEnrolled);
-    existing.syncedBatches = mergeBatches(existing.syncedBatches, incomingBatches);
-    existing.updatedAt = new Date().toISOString();
-    userStore.accounts[accountKey] = existing;
+    const next = Array.from(new Set(incoming));
+    session.enrolledIds = next;
+    userStore.enrolledByUser[session.userId] = next;
     saveUserStore();
-
-    if (incomingBatches.length > 0) {
-      upsertBatchesInPublicFile(incomingBatches);
-    }
   }
 
   return res.json({
     success: true,
-    enrolledIds: existing.enrolledIds,
-    syncedBatches: existing.syncedBatches.map(formatBatchForClient),
-    updatedAt: existing.updatedAt
+    enrolledIds: userStore.enrolledByUser[session.userId] || session.enrolledIds || []
   });
 });
 
-// API: Folder contents (Folders, Lectures/Videos, Attached PDFs, Standalone PDFs)
-app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request, res: Response) => {
-  const rawCourseId = (req.query.course_id as string) || (req.query.id as string);
-  const parentId = (req.query.parent_id as string) || '-1';
-  const rawPathParam = req.query.path as string | undefined;
-
-  if (!rawCourseId) {
-    return res.status(400).json({ error: 'course_id is required' });
+// API: Logged-in user's own batches ONLY via POST /api/courses/my-courses
+app.get('/api/batches', async (req: Request, res: Response) => {
+  const session = resolveSessionFromReq(req);
+  if (!session) {
+    return res.status(401).json({ sessionExpired: true, error: 'Please sign in with your Vidyagram ID and password first.' });
   }
 
-  let courseId = await resolveCourseId(rawCourseId);
-  let virtualSubCourseId = '';
-  let pathArray: string[] = [];
-
-  if (parentId && parentId.startsWith('__COURSE__:')) {
-    const remainder = parentId.slice('__COURSE__:'.length);
-    const sepIdx = remainder.indexOf('::');
-    if (sepIdx !== -1) {
-      virtualSubCourseId = remainder.slice(0, sepIdx).trim();
-      const rawSubPath = remainder.slice(sepIdx + 2);
-      try {
-        const parsed = JSON.parse(rawSubPath);
-        if (Array.isArray(parsed)) pathArray = parsed.map(String);
-      } catch {
-        if (rawSubPath) pathArray = [rawSubPath];
-      }
-    } else {
-      virtualSubCourseId = remainder.trim();
-    }
-    if (virtualSubCourseId) {
-      courseId = await resolveCourseId(virtualSubCourseId);
-    }
-  } else if (rawPathParam) {
-    try {
-      const parsed = JSON.parse(rawPathParam);
-      if (Array.isArray(parsed)) pathArray = parsed.map(String);
-    } catch {
-      pathArray = [rawPathParam];
-    }
-  } else if (parentId && parentId !== '-1') {
-    if (parentId.trim().startsWith('[')) {
-      try {
-        const parsed = JSON.parse(parentId);
-        if (Array.isArray(parsed)) pathArray = parsed.map(String);
-      } catch {
-        pathArray = [parentId];
-      }
-    } else {
-      pathArray = [parentId];
-    }
+  const valid = await refreshSessionTokenIfNeeded(session);
+  if (!valid) {
+    return res.status(401).json({ sessionExpired: true, error: 'Your Vidyagram session expired. Please sign in again.' });
   }
 
-  const effectiveUserId = resolveEffectiveUserId(req);
-  const cacheKey = `folder_${courseId}_${effectiveUserId}_${JSON.stringify(pathArray)}_${virtualSubCourseId ? 'v' : 'n'}`;
-  const cached = cache.get(cacheKey);
-  if (cached && Date.now() - cached.time < CACHE_TTL) {
-    return res.json(cached.data);
+  const forceRefresh = req.query.force === '1';
+  const cached = myCoursesCache.get(session.sessionId);
+  if (!forceRefresh && cached && Date.now() - cached.fetchedAt < 15_000) {
+    return res.json({ new: cached.batches, total: cached.batches.length });
   }
 
   try {
-    const fetchUpstreamFolder = async (uid: string) => {
-      const query = new URLSearchParams({
-        action: 'folder',
-        courseId,
-        userId: uid
+    const upstream = await fetchVidyagramWith401Retry(
+      session,
+      `${VIDYAGRAM_API_BASE}/courses/my-courses`,
+      (headers) => ({
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ userId: session.userId })
+      }),
+      { timeoutMs: 12000, maxRetries: 3, label: 'vidyagram/my-courses', logTextBody: false }
+    );
+
+    if (upstream.status === 503) {
+      const retryAfter = upstream.headers.get('retry-after');
+      if (retryAfter) res.setHeader('Retry-After', retryAfter);
+      return res.status(503).json({
+        error: 'Vidyagram server returned 503 (Service Temporarily Unavailable). Please wait a moment and try again.'
       });
-      if (pathArray.length > 0) {
-        query.set('path', JSON.stringify(pathArray));
-      }
-      const targetUrl = `${UPSTREAM_BASE}/api.php?${query.toString()}`;
-      return fetch(targetUrl, { headers: UPSTREAM_HEADERS });
-    };
-
-    let upstream = await fetchUpstreamFolder(effectiveUserId);
-    if (!upstream.ok && effectiveUserId !== DEFAULT_USER_ID) {
-      upstream = await fetchUpstreamFolder(DEFAULT_USER_ID);
     }
 
-    if (!upstream.ok) {
-      if (upstream.status === 404) {
-        return res.json({ status: 200, message: 'Success', data: [], path: pathArray });
-      }
-      throw new Error(`Upstream returned ${upstream.status}`);
+    const json = await upstream.json().catch(() => null);
+    if (isUpstreamUnauthorized(upstream.status, json as { state?: unknown; msg?: string; message?: string } | null)) {
+      invalidateSession(session);
+      const errMsg =
+        (json as { msg?: string; message?: string } | null)?.msg ||
+        (json as { msg?: string; message?: string } | null)?.message ||
+        'Session has been terminated. Please login again.';
+      return res.status(401).json({ sessionExpired: true, error: errMsg });
     }
 
-    let json = (await upstream.json()) as {
+    if (!upstream.ok || !json) {
+      const errMsg =
+        (json as { msg?: string; message?: string; error?: string } | null)?.msg ||
+        (json as { msg?: string; message?: string; error?: string } | null)?.message ||
+        `Vidyagram returned status ${upstream.status}`;
+      return res.status(502).json({ error: errMsg });
+    }
+
+    const batches = extractMyCourses(json);
+    myCoursesCache.set(session.sessionId, { batches, fetchedAt: Date.now() });
+    return res.json({ new: batches, total: batches.length });
+  } catch (err: unknown) {
+    const error = err as Error;
+    return res.status(502).json({ error: error.message || 'Failed to load your Vidyagram batches.' });
+  }
+});
+
+interface VidyagramClassObj {
+  _id?: string;
+  id?: string;
+  classId?: string;
+  courseClassId?: string;
+  course?: string;
+  courseId?: string;
+  title?: string;
+  className?: string;
+  teacherName?: string;
+  facultyName?: string;
+  duration?: number;
+  image?: string;
+  thumbnail?: string;
+  class_link?: string;
+  link?: string;
+  videoUrl?: string;
+  streamUrl?: string;
+  isYoutubeRedirect?: boolean;
+  is_aws_video?: boolean;
+  streamStatus?: string;
+  hasPlayback?: boolean;
+  startDate?: string;
+  addedAt?: string;
+  classCreatedAt?: string;
+  classPdf?: Array<{ id?: string; _id?: string; pdfId?: string; title?: string; fileName?: string; name?: string; asset?: { sizeBytes?: number } }>;
+}
+
+function normalizeVidyagramClass(cls: VidyagramClassObj, fallbackCourseId: string, parentId: string) {
+  const videoId = String(cls.classId || cls._id || cls.id || cls.courseClassId || '').trim();
+  if (!videoId) return null;
+
+  const clsCourseId = String(cls.course || cls.courseId || fallbackCourseId).trim();
+  const rawLink = String(cls.class_link || cls.link || cls.videoUrl || cls.streamUrl || '').trim();
+  const isBareYtId = /^[a-zA-Z0-9_-]{11}$/.test(rawLink) && !cls.hasPlayback && !cls.is_aws_video;
+  const isYt = Boolean(cls.isYoutubeRedirect) || /youtube\.com|youtu\.be/i.test(rawLink) || isBareYtId;
+  const isDirectHttp = /^https?:\/\//i.test(rawLink) && !isYt;
+  const clsTitle = String(cls.title || cls.className || 'Untitled Lecture').trim();
+
+  const attachedPdfs = (Array.isArray(cls.classPdf) ? cls.classPdf : [])
+    .map((p) => {
+      const pdfId = String(p.id || p.pdfId || p._id || '').trim();
+      if (!pdfId) return null;
+      const pdfTitle = String(p.title || p.fileName || p.name || 'Class Notes').trim();
+      const pdfLink = `${VIDYAGRAM_API_BASE}/classes/${encodeURIComponent(videoId)}/pdfs/${encodeURIComponent(pdfId)}/access`;
+      return { id: pdfId, title: pdfTitle, pdf_link: pdfLink, sizeBytes: p.asset?.sizeBytes || 0 };
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null);
+
+  const firstPdfUrl = attachedPdfs[0]?.pdf_link || '';
+  classMetaCache.set(`${clsCourseId}_${videoId}`, {
+    title: clsTitle,
+    ytUrl: isYt ? rawLink : '',
+    directUrl: isDirectHttp ? rawLink : '',
+    pdfUrl: firstPdfUrl
+  });
+
+  const streamStatus = String(cls.streamStatus || '').toLowerCase();
+  const isUpcoming = streamStatus === 'upcoming' || (cls.hasPlayback === false && !isYt && !isDirectHttp && !rawLink);
+  const isLiveNow = !isUpcoming && streamStatus === 'live';
+
+  return {
+    id: videoId,
+    course_id: clsCourseId,
+    parent_id: parentId,
+    Title: clsTitle,
+    title: clsTitle,
+    material_type: 'VIDEO',
+    type: 'VIDEO',
+    thumbnail: wrapImgProxy(cls.image || cls.thumbnail),
+    duration: '',
+    duration_in_secs: String(cls.duration || 0),
+    event_date: cls.startDate || cls.addedAt || cls.classCreatedAt || '',
+    teacherName: cls.teacherName || cls.facultyName || '',
+    pdf_link: firstPdfUrl,
+    class_pdfs: attachedPdfs,
+    live_status: isLiveNow ? 1 : isUpcoming ? 2 : 0
+  };
+}
+
+interface VidyagramTopicObj {
+  topicId?: string;
+  _id?: string;
+  id?: string;
+  topicName?: string;
+  title?: string;
+  totalClasses?: number;
+  pdfCount?: number;
+  topicImage?: string;
+  image?: string;
+  sections?: Array<{
+    _id?: string;
+    id?: string;
+    sectionName?: string;
+    sectionImage?: string;
+    image?: string;
+    classCount?: number;
+  }>;
+}
+
+async function fetchTopicAndSectionContents(
+  courseId: string,
+  parentId: string,
+  session: SessionRecord
+): Promise<{ items: unknown[]; errorStatus?: number; errorMsg?: string }> {
+  const items: unknown[] = [];
+
+  if (parentId.startsWith('topic:')) {
+    const topicId = parentId.slice('topic:'.length).trim();
+    const [classesRes, pdfsRes] = await Promise.all([
+      fetchVidyagramWith401Retry(
+        session,
+        `${VIDYAGRAM_API_BASE}/topics/${encodeURIComponent(topicId)}/classes?courseId=${encodeURIComponent(courseId)}&userId=${encodeURIComponent(session.userId)}`,
+        (headers) => ({ headers }),
+        { timeoutMs: 12000, maxRetries: 2, label: 'vidyagram/topic_classes', logTextBody: false }
+      ),
+      fetchWithTimeout(
+        `${VIDYAGRAM_API_BASE}/courses/${encodeURIComponent(courseId)}/pdfs?groupBy=topic`,
+        { headers: buildAuthHeaders(session) },
+        10000
+      ).catch(() => null)
+    ]);
+
+    if (classesRes.status === 503) {
+      return {
+        items: [],
+        errorStatus: 503,
+        errorMsg: 'Vidyagram server returned 503 (Service Temporarily Unavailable). Please try again in a moment.'
+      };
+    }
+
+    const classesJson = (await classesRes.json().catch(() => null)) as {
       state?: number;
       msg?: string;
-      data?: {
-        path?: string[];
-        folders?: Array<{
-          name?: string;
-          videos?: number;
-          pdfs?: number;
-          locked?: boolean;
-          position?: number;
-          image?: string;
-        }>;
-        classes?: Array<{
-          _id?: string;
-          classId?: string;
-          courseClassId?: string;
-          course?: string;
-          title?: string;
-          teacherName?: string;
-          duration?: number;
-          image?: string;
-          class_link?: string;
-          link?: string;
-          isYoutubeRedirect?: boolean;
-          streamStatus?: string;
-          hasPlayback?: boolean;
-          startDate?: string;
-          addedAt?: string;
-          classCreatedAt?: string;
-          classPdf?: Array<{
-            id?: string;
-            _id?: string;
-            pdfId?: string;
-            title?: string;
-            fileName?: string;
-            name?: string;
-            asset?: { sizeBytes?: number };
-          }>;
-        }>;
-        pdfs?: Array<{
-          id?: string;
-          _id?: string;
-          pdfId?: string;
-          course?: string;
-          title?: string;
-          fileName?: string;
-          name?: string;
-          teacherName?: string;
-          createdAt?: string;
-          updatedAt?: string;
-          asset?: { sizeBytes?: number };
-        }>;
+      message?: string;
+      data?: VidyagramClassObj[] | { classes?: VidyagramClassObj[]; pdfs?: Array<Record<string, unknown>> };
+      classes?: VidyagramClassObj[];
+    } | null;
+
+    if (isUpstreamUnauthorized(classesRes.status, classesJson)) {
+      invalidateSession(session);
+      return {
+        items: [],
+        errorStatus: 401,
+        errorMsg: classesJson?.msg || classesJson?.message || 'Session has been terminated. Please login again.'
+      };
+    }
+
+    const rawClasses: VidyagramClassObj[] = Array.isArray(classesJson?.data)
+      ? classesJson.data
+      : Array.isArray((classesJson?.data as { classes?: VidyagramClassObj[] } | undefined)?.classes)
+      ? ((classesJson?.data as { classes?: VidyagramClassObj[] }).classes || [])
+      : Array.isArray(classesJson?.classes)
+      ? classesJson.classes
+      : [];
+
+    for (const cls of rawClasses) {
+      const normalized = normalizeVidyagramClass(cls, courseId, parentId);
+      if (normalized) items.push(normalized);
+    }
+
+    if (pdfsRes && pdfsRes.ok) {
+      const pdfsJson = (await pdfsRes.json().catch(() => null)) as {
+        data?: { topics?: Array<{ topicId?: string; _id?: string; pdfs?: Array<Record<string, unknown>> }> };
       } | null;
+      const topics = pdfsJson?.data?.topics || [];
+      const matchedTopic = topics.find((t) => String(t.topicId || t._id || '') === topicId);
+      for (const pdf of matchedTopic?.pdfs || []) {
+        const pdfId = String(pdf.id || pdf.pdfId || pdf._id || '').trim();
+        if (!pdfId) continue;
+        const pdfTitle = String(pdf.title || pdf.fileName || pdf.name || 'PDF Document').trim();
+        items.push({
+          id: pdfId,
+          course_id: String(pdf.course || courseId),
+          parent_id: parentId,
+          Title: pdfTitle,
+          title: pdfTitle,
+          material_type: 'PDF',
+          type: 'PDF',
+          pdf_link: `${VIDYAGRAM_API_BASE}/courses/${encodeURIComponent(courseId)}/pdfs/${encodeURIComponent(pdfId)}/access`,
+          event_date: String(pdf.createdAt || pdf.updatedAt || ''),
+          teacherName: String(pdf.teacherName || '')
+        });
+      }
+    }
+
+    return { items };
+  }
+
+  // Root or section:<sectionId> -> load topic-and-section
+  const [tsRes, pdfsRes] = await Promise.all([
+    fetchVidyagramWith401Retry(
+      session,
+      `${VIDYAGRAM_API_BASE}/topic-and-section?courseId=${encodeURIComponent(courseId)}&userId=${encodeURIComponent(session.userId)}`,
+      (headers) => ({ headers }),
+      { timeoutMs: 12000, maxRetries: 2, label: 'vidyagram/topic_section', logTextBody: false }
+    ),
+    parentId === '-1'
+      ? fetchWithTimeout(
+          `${VIDYAGRAM_API_BASE}/courses/${encodeURIComponent(courseId)}/pdfs?groupBy=topic`,
+          { headers: buildAuthHeaders(session) },
+          10000
+        ).catch(() => null)
+      : Promise.resolve(null)
+  ]);
+
+  if (tsRes.status === 503) {
+    return {
+      items: [],
+      errorStatus: 503,
+      errorMsg: 'Vidyagram server returned 503 (Service Temporarily Unavailable). Please try again in a moment.'
     };
+  }
 
-    const isPayloadEmpty = (d?: typeof json.data) =>
-      !d ||
-      ((!Array.isArray(d.folders) || d.folders.length === 0) &&
-        (!Array.isArray(d.classes) || d.classes.length === 0) &&
-        (!Array.isArray(d.pdfs) || d.pdfs.length === 0));
+  const tsJson = (await tsRes.json().catch(() => null)) as {
+    state?: number;
+    msg?: string;
+    message?: string;
+    data?: { topics?: VidyagramTopicObj[] };
+    topics?: VidyagramTopicObj[];
+  } | null;
 
-    // If a user-specific userId failed, returned non-200, or yielded empty data, retry cleanly with DEFAULT_USER_ID
-    if (
-      effectiveUserId !== DEFAULT_USER_ID &&
-      ((json.state && json.state !== 200) || isPayloadEmpty(json.data))
-    ) {
-      const fallbackRes = await fetchUpstreamFolder(DEFAULT_USER_ID);
-      if (fallbackRes.ok) {
-        const fallbackJson = (await fallbackRes.json()) as typeof json;
-        if (!fallbackJson.state || fallbackJson.state === 200 || !isPayloadEmpty(fallbackJson.data)) {
-          json = fallbackJson;
+  if (isUpstreamUnauthorized(tsRes.status, tsJson)) {
+    invalidateSession(session);
+    return {
+      items: [],
+      errorStatus: 401,
+      errorMsg: tsJson?.msg || tsJson?.message || 'Session has been terminated. Please login again.'
+    };
+  }
+
+  const topics: VidyagramTopicObj[] = tsJson?.data?.topics || tsJson?.topics || [];
+
+  if (parentId.startsWith('section:')) {
+    const targetSecId = parentId.slice('section:'.length).trim();
+    for (const topic of topics) {
+      const hasSection = (topic.sections || []).some((s) => String(s._id || s.id || '') === targetSecId);
+      if (!hasSection) continue;
+      const tId = String(topic.topicId || topic._id || topic.id || '').trim();
+      if (!tId) continue;
+      items.push({
+        id: `topic:${tId}`,
+        course_id: courseId,
+        parent_id: parentId,
+        Title: String(topic.topicName || topic.title || 'Subject'),
+        title: String(topic.topicName || topic.title || 'Subject'),
+        material_type: 'FOLDER',
+        type: 'FOLDER',
+        thumbnail: wrapImgProxy(topic.topicImage || topic.image),
+        videos_count: topic.totalClasses ?? 0,
+        files_count: topic.pdfCount ?? 0
+      });
+    }
+    return { items };
+  }
+
+  // Root (-1): group by sections if present, plus direct topics
+  const sectionMap = new Map<string, { id: string; name: string; image: string; videos: number; pdfs: number }>();
+  const directTopics: VidyagramTopicObj[] = [];
+
+  for (const topic of topics) {
+    const secs = Array.isArray(topic.sections) ? topic.sections.filter((s) => s && (s._id || s.id) && s.sectionName) : [];
+    if (secs.length > 0) {
+      for (const sec of secs) {
+        const sId = String(sec._id || sec.id || '').trim();
+        if (!sId) continue;
+        const existing = sectionMap.get(sId);
+        if (!existing) {
+          sectionMap.set(sId, {
+            id: sId,
+            name: String(sec.sectionName || 'Section'),
+            image: String(sec.sectionImage || sec.image || ''),
+            videos: Number(sec.classCount ?? topic.totalClasses ?? 0),
+            pdfs: Number(topic.pdfCount ?? 0)
+          });
+        } else {
+          existing.videos += Number(topic.totalClasses ?? 0);
+          existing.pdfs += Number(topic.pdfCount ?? 0);
+        }
+      }
+    } else {
+      directTopics.push(topic);
+    }
+  }
+
+  for (const sec of sectionMap.values()) {
+    items.push({
+      id: `section:${sec.id}`,
+      course_id: courseId,
+      parent_id: parentId,
+      Title: sec.name,
+      title: sec.name,
+      material_type: 'FOLDER',
+      type: 'FOLDER',
+      thumbnail: wrapImgProxy(sec.image),
+      videos_count: sec.videos,
+      files_count: sec.pdfs
+    });
+  }
+
+  for (const topic of directTopics) {
+    const tId = String(topic.topicId || topic._id || topic.id || '').trim();
+    if (!tId) continue;
+    items.push({
+      id: `topic:${tId}`,
+      course_id: courseId,
+      parent_id: parentId,
+      Title: String(topic.topicName || topic.title || 'Subject'),
+      title: String(topic.topicName || topic.title || 'Subject'),
+      material_type: 'FOLDER',
+      type: 'FOLDER',
+      thumbnail: wrapImgProxy(topic.topicImage || topic.image),
+      videos_count: topic.totalClasses ?? 0,
+      files_count: topic.pdfCount ?? 0
+    });
+  }
+
+  if (pdfsRes && pdfsRes.ok) {
+    const pdfsJson = (await pdfsRes.json().catch(() => null)) as {
+      data?: { topics?: Array<{ topicName?: string; pdfs?: Array<Record<string, unknown>> }> };
+    } | null;
+    if (items.length === 0) {
+      for (const topicGrp of pdfsJson?.data?.topics || []) {
+        for (const pdf of topicGrp.pdfs || []) {
+          const pdfId = String(pdf.id || pdf.pdfId || pdf._id || '').trim();
+          if (!pdfId) continue;
+          const pdfTitle = String(pdf.title || pdf.fileName || pdf.name || 'PDF Document').trim();
+          items.push({
+            id: pdfId,
+            course_id: String(pdf.course || courseId),
+            parent_id: parentId,
+            Title: pdfTitle,
+            title: pdfTitle,
+            material_type: 'PDF',
+            type: 'PDF',
+            pdf_link: `${VIDYAGRAM_API_BASE}/courses/${encodeURIComponent(courseId)}/pdfs/${encodeURIComponent(pdfId)}/access`,
+            event_date: String(pdf.createdAt || pdf.updatedAt || ''),
+            teacherName: String(pdf.teacherName || '')
+          });
         }
       }
     }
+  }
 
-    if (json.state && json.state !== 200) {
-      if (json.state === 404 || /empty|not found|no folder/i.test(json.msg || '')) {
+  return { items };
+}
+
+// API: Folder / Subjects / Lectures inside a batch (supports both folder-view and topic-and-section courses)
+app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request, res: Response) => {
+  const session = resolveSessionFromReq(req);
+  if (!session) {
+    return res.status(401).json({ status: 401, sessionExpired: true, error: 'Please sign in with your Vidyagram ID and password first.' });
+  }
+
+  const valid = await refreshSessionTokenIfNeeded(session);
+  if (!valid) {
+    return res.status(401).json({ status: 401, sessionExpired: true, error: 'Session expired. Please sign in again.' });
+  }
+
+  const courseId = String(req.query.course_id || req.query.id || '').trim();
+  const parentId = String(req.query.parent_id || '-1').trim();
+  const rawPathParam = req.query.path ? String(req.query.path) : '';
+
+  if (!courseId) {
+    return res.status(400).json({ status: 400, error: 'course_id is required' });
+  }
+
+  try {
+    // Handle topic-and-section navigation directly
+    if (parentId.startsWith('section:') || parentId.startsWith('topic:')) {
+      const topicResult = await fetchTopicAndSectionContents(courseId, parentId, session);
+      if (topicResult.errorStatus) {
+        return res.status(topicResult.errorStatus).json({
+          status: topicResult.errorStatus,
+          ...(topicResult.errorStatus === 401 ? { sessionExpired: true } : {}),
+          error: topicResult.errorMsg
+        });
+      }
+      return res.json({ status: 200, message: 'Success', data: topicResult.items, path: [] });
+    }
+
+    let pathArray: string[] = [];
+    if (rawPathParam) {
+      try {
+        const p = JSON.parse(rawPathParam);
+        if (Array.isArray(p)) pathArray = p.map(String);
+      } catch {
+        pathArray = [rawPathParam];
+      }
+    } else if (parentId && parentId !== '-1') {
+      if (parentId.startsWith('[')) {
+        try {
+          const p = JSON.parse(parentId);
+          if (Array.isArray(p)) pathArray = p.map(String);
+        } catch {
+          pathArray = [parentId];
+        }
+      } else {
+        pathArray = [parentId];
+      }
+    }
+
+    const query = new URLSearchParams({ userId: session.userId });
+    if (pathArray.length > 0) {
+      query.set('path', JSON.stringify(pathArray));
+    }
+
+    const upstream = await fetchVidyagramWith401Retry(
+      session,
+      `${VIDYAGRAM_API_BASE}/courses/${encodeURIComponent(courseId)}/folder?${query.toString()}`,
+      (headers) => ({ headers }),
+      { timeoutMs: 12000, maxRetries: 3, label: 'vidyagram/folder', logTextBody: false }
+    );
+
+    if (upstream.status === 503) {
+      const retryAfter = upstream.headers.get('retry-after');
+      if (retryAfter) res.setHeader('Retry-After', retryAfter);
+      return res.status(503).json({
+        status: 503,
+        error: 'Vidyagram server returned 503 (Service Temporarily Unavailable). Please wait a moment and try again.'
+      });
+    }
+
+    const json = (await upstream.json().catch(() => null)) as {
+      state?: number;
+      msg?: string;
+      message?: string;
+      data?: {
+        path?: string[];
+        folders?: Array<{ name?: string; videos?: number; pdfs?: number; position?: number; image?: string }>;
+        classes?: VidyagramClassObj[];
+        pdfs?: Array<{ id?: string; _id?: string; pdfId?: string; course?: string; title?: string; fileName?: string; name?: string; teacherName?: string; createdAt?: string; updatedAt?: string; asset?: { sizeBytes?: number } }>;
+      };
+    } | null;
+
+    if (isUpstreamUnauthorized(upstream.status, json)) {
+      invalidateSession(session);
+      return res.status(401).json({
+        status: 401,
+        sessionExpired: true,
+        error: json?.msg || json?.message || 'Session has been terminated. Please login again.'
+      });
+    }
+
+    const stateNum = Number(json?.state ?? upstream.status);
+    if (!json || !upstream.ok || (json.state && stateNum !== 200)) {
+      if (parentId === '-1' && (stateNum === 404 || stateNum === 400)) {
+        const topicResult = await fetchTopicAndSectionContents(courseId, '-1', session);
+        if (topicResult.errorStatus === 401) {
+          return res.status(401).json({ status: 401, sessionExpired: true, error: topicResult.errorMsg });
+        }
+        if (!topicResult.errorStatus && topicResult.items.length > 0) {
+          return res.json({ status: 200, message: 'Success', data: topicResult.items, path: [] });
+        }
+      }
+      if (stateNum === 404) {
         return res.json({ status: 200, message: 'Success', data: [], path: pathArray });
       }
-      throw new Error(json.msg || `Upstream state ${json.state}`);
+      return res.status(stateNum === 403 ? 403 : 502).json({
+        status: stateNum,
+        error: json?.msg || `Vidyagram returned status ${stateNum}`
+      });
     }
 
     const folderData = json.data || {};
     const currentPath = Array.isArray(folderData.path) ? folderData.path : pathArray;
     const items: unknown[] = [];
 
-    // 1. Subfolders
-    const folders = [...(folderData.folders || [])].sort(
-      (a, b) => (a.position ?? 9999) - (b.position ?? 9999)
-    );
+    const folders = [...(folderData.folders || [])].sort((a, b) => (a.position ?? 9999) - (b.position ?? 9999));
     for (const folder of folders) {
       if (!folder.name) continue;
       const nextPath = [...currentPath, folder.name];
-      const nextFolderId = virtualSubCourseId
-        ? `__COURSE__:${virtualSubCourseId}::${JSON.stringify(nextPath)}`
-        : JSON.stringify(nextPath);
       items.push({
-        id: nextFolderId,
+        id: JSON.stringify(nextPath),
         course_id: courseId,
         parent_id: parentId,
         Title: folder.name,
@@ -1810,101 +1381,18 @@ app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request,
       });
     }
 
-    // Combo / bundle fallback: if root of a combo batch is empty on upstream, expose its constituent batches as subject folders
-    if (
-      !virtualSubCourseId &&
-      pathArray.length === 0 &&
-      isPayloadEmpty(folderData) &&
-      COMBO_SUB_BATCH_MAP[courseId]
-    ) {
-      const { newList } = readPublicBatchesFile();
-      const byId = new Map(newList.map((b) => [String(b.id), b]));
-      for (const subId of COMBO_SUB_BATCH_MAP[courseId]) {
-        const subBatch = byId.get(subId);
-        const subTitle = subBatch?.title || `Subject Batch (${subId.slice(-6).toUpperCase()})`;
-        items.push({
-          id: `__COURSE__:${subId}`,
-          course_id: subId,
-          parent_id: parentId,
-          Title: subTitle,
-          title: subTitle,
-          material_type: 'FOLDER',
-          type: 'FOLDER',
-          thumbnail: formatThumbForClient(subBatch?.thumbnail || ''),
-          videos_count: 0,
-          files_count: 0
-        });
-      }
-    }
-
-    // 2. Classes / Video Lectures
     for (const cls of folderData.classes || []) {
-      const videoId = String(cls.classId || cls._id || cls.courseClassId || '').trim();
-      if (!videoId) continue;
-
-      const clsCourseId = String(cls.course || courseId).trim();
-      const ytRaw = String(cls.class_link || cls.link || '').trim();
-      const isYt = Boolean(cls.isYoutubeRedirect) || /youtube\.com|youtu\.be/i.test(ytRaw);
-
-      const attachedPdfs = (Array.isArray(cls.classPdf) ? cls.classPdf : [])
-        .map((p) => {
-          const pdfId = String(p.id || p.pdfId || p._id || '').trim();
-          if (!pdfId) return null;
-          const pdfTitle = String(p.title || p.fileName || p.name || 'Class Notes').trim();
-          const pdfLink = `${UPSTREAM_BASE}/play.php?type=pdf&course_id=${encodeURIComponent(clsCourseId)}&class_id=${encodeURIComponent(videoId)}&pdf_id=${encodeURIComponent(pdfId)}`;
-          return {
-            id: pdfId,
-            title: pdfTitle,
-            pdf_link: pdfLink,
-            sizeBytes: p.asset?.sizeBytes || 0
-          };
-        })
-        .filter((x): x is NonNullable<typeof x> => x !== null);
-
-      const firstPdfUrl = attachedPdfs[0]?.pdf_link || '';
-      const clsTitle = String(cls.title || 'Untitled Lecture').trim();
-
-      const meta = {
-        title: clsTitle,
-        ytUrl: isYt ? ytRaw : '',
-        pdfUrl: firstPdfUrl
-      };
-      classMetaCache.set(`${clsCourseId}_${videoId}`, meta);
-      classMetaCache.set(`${courseId}_${videoId}`, meta);
-
-      const streamStatus = String(cls.streamStatus || '').toLowerCase();
-      const isUpcoming =
-        streamStatus === 'upcoming' ||
-        (cls.hasPlayback === false && !isYt && !ytRaw);
-      const isLiveNow = !isUpcoming && streamStatus === 'live';
-
-      items.push({
-        id: videoId,
-        course_id: clsCourseId,
-        parent_id: parentId,
-        Title: clsTitle,
-        title: clsTitle,
-        material_type: 'VIDEO',
-        type: 'VIDEO',
-        thumbnail: wrapImgProxy(cls.image),
-        duration: '',
-        duration_in_secs: String(cls.duration || 0),
-        event_date: cls.startDate || cls.addedAt || cls.classCreatedAt || '',
-        teacherName: cls.teacherName || '',
-        pdf_link: firstPdfUrl,
-        class_pdfs: attachedPdfs,
-        live_status: isLiveNow ? 1 : isUpcoming ? 2 : 0
-      });
+      const normalized = normalizeVidyagramClass(cls, courseId, parentId);
+      if (normalized) items.push(normalized);
     }
 
-    // 3. Standalone PDFs / Notes
     for (const pdf of folderData.pdfs || []) {
       const pdfId = String(pdf.id || pdf.pdfId || pdf._id || '').trim();
       if (!pdfId) continue;
 
       const pdfCourseId = String(pdf.course || courseId).trim();
       const pdfTitle = String(pdf.title || pdf.fileName || pdf.name || 'PDF Document').trim();
-      const pdfLink = `${UPSTREAM_BASE}/play.php?type=pdf&course_id=${encodeURIComponent(pdfCourseId)}&pdf_id=${encodeURIComponent(pdfId)}`;
+      const pdfLink = `${VIDYAGRAM_API_BASE}/courses/${encodeURIComponent(pdfCourseId)}/pdfs/${encodeURIComponent(pdfId)}/access`;
 
       items.push({
         id: pdfId,
@@ -1921,133 +1409,126 @@ app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request,
       });
     }
 
-    const responsePayload = {
-      status: 200,
-      message: 'Success',
-      data: items,
-      path: currentPath
-    };
+    // Fallback: if root /folder was empty, check topic-and-section layout
+    if (parentId === '-1' && items.length === 0) {
+      const topicResult = await fetchTopicAndSectionContents(courseId, '-1', session);
+      if (!topicResult.errorStatus && topicResult.items.length > 0) {
+        return res.json({ status: 200, message: 'Success', data: topicResult.items, path: [] });
+      }
+    }
 
-    cache.set(cacheKey, { time: Date.now(), data: responsePayload });
-    return res.json(responsePayload);
+    return res.json({ status: 200, message: 'Success', data: items, path: currentPath });
   } catch (err: unknown) {
     const error = err as Error;
-    console.error('Error in folder_contents:', error.message);
-    res.status(500).json({ status: 500, message: error.message, data: [] });
+    return res.status(502).json({ status: 502, error: error.message || 'Failed to load folder contents.' });
   }
 });
 
-// API: Course Live / Recent Classes & Tests aggregation
+// API: Live / Recent classes & Tests inside a batch
 app.get('/api/course_extras', async (req: Request, res: Response) => {
-  const rawCourseId = (req.query.course_id as string) || (req.query.id as string);
-  if (!rawCourseId) {
-    return res.status(400).json({ error: 'course_id is required' });
+  const session = resolveSessionFromReq(req);
+  if (!session) {
+    return res.status(401).json({ live: [], recent: [], tests: [], sessionExpired: true, error: 'Login required.' });
   }
 
-  const courseId = await resolveCourseId(rawCourseId);
-  const effectiveUserId = resolveEffectiveUserId(req);
-  const cacheKey = `extras_${courseId}_${effectiveUserId}`;
-  const cached = cache.get(cacheKey);
-  if (cached && Date.now() - cached.time < 1000 * 60 * 15) {
-    return res.json(cached.data);
+  const valid = await refreshSessionTokenIfNeeded(session);
+  if (!valid) {
+    return res.status(401).json({ live: [], recent: [], tests: [], sessionExpired: true, error: 'Session expired. Please sign in again.' });
+  }
+
+  const courseId = String(req.query.course_id || req.query.id || '').trim();
+  if (!courseId) {
+    return res.status(400).json({ live: [], recent: [], tests: [], error: 'course_id is required' });
   }
 
   try {
-    const fetchFolderJson = async (targetCourseId: string, pathArr: string[]) => {
-      const q = new URLSearchParams({
-        action: 'folder',
-        courseId: targetCourseId,
-        userId: effectiveUserId
-      });
-      if (pathArr.length > 0) q.set('path', JSON.stringify(pathArr));
-      let r = await fetch(`${UPSTREAM_BASE}/api.php?${q.toString()}`, { headers: UPSTREAM_HEADERS });
-      if (!r.ok && effectiveUserId !== DEFAULT_USER_ID) {
-        q.set('userId', DEFAULT_USER_ID);
-        r = await fetch(`${UPSTREAM_BASE}/api.php?${q.toString()}`, { headers: UPSTREAM_HEADERS });
+    const [todayRes, prevRes, testsRes] = await Promise.all([
+      fetchWithTimeout(
+        `${VIDYAGRAM_API_BASE}/courses/${encodeURIComponent(courseId)}/class-tabs`,
+        {
+          method: 'POST',
+          headers: { ...buildAuthHeaders(session), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ tab: 'today', limit: 50 })
+        },
+        10000
+      ).catch(() => null),
+      fetchWithTimeout(
+        `${VIDYAGRAM_API_BASE}/courses/${encodeURIComponent(courseId)}/class-tabs`,
+        {
+          method: 'POST',
+          headers: { ...buildAuthHeaders(session), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ tab: 'previous', limit: 50 })
+        },
+        10000
+      ).catch(() => null),
+      fetchWithTimeout(
+        `${VIDYAGRAM_API_BASE}/courses/${encodeURIComponent(courseId)}/tests?userId=${encodeURIComponent(session.userId)}`,
+        { headers: buildAuthHeaders(session) },
+        10000
+      ).catch(() => null)
+    ]);
+
+    if (todayRes?.status === 401 || prevRes?.status === 401 || testsRes?.status === 401) {
+      const refreshed = await tryRefreshSessionToken(session, true);
+      if (!refreshed) {
+        return res.status(401).json({
+          live: [],
+          recent: [],
+          tests: [],
+          sessionExpired: true,
+          error: 'Session has been terminated. Please login again.'
+        });
       }
-      if (!r.ok) return null;
-      const parsed = (await r.json()) as {
-        state?: number;
-        data?: {
-          folders?: Array<{ name?: string }>;
-          classes?: Array<Record<string, unknown>>;
-        };
-      };
-      if (
-        effectiveUserId !== DEFAULT_USER_ID &&
-        ((parsed.state && parsed.state !== 200) ||
-          (!parsed.data?.folders?.length && !parsed.data?.classes?.length))
-      ) {
-        q.set('userId', DEFAULT_USER_ID);
-        const fb = await fetch(`${UPSTREAM_BASE}/api.php?${q.toString()}`, { headers: UPSTREAM_HEADERS });
-        if (fb.ok) return (await fb.json()) as typeof parsed;
+    }
+
+    const live: unknown[] = [];
+    const recent: unknown[] = [];
+    const seenVideoIds = new Set<string>();
+
+    const collectClasses = (classes: VidyagramClassObj[], preferLive: boolean) => {
+      for (const cls of classes) {
+        const normalized = normalizeVidyagramClass(cls, courseId, '-1');
+        if (!normalized || seenVideoIds.has(normalized.id)) continue;
+        seenVideoIds.add(normalized.id);
+        if (preferLive || normalized.live_status === 1 || normalized.live_status === 2) {
+          live.push(normalized);
+        } else {
+          recent.push(normalized);
+        }
       }
-      return parsed;
     };
 
-    const root = await fetchFolderJson(courseId, []);
-    const rawClasses: Array<Record<string, unknown>> = [...(root?.data?.classes || [])];
-    let topFolders = (root?.data?.folders || []).slice(0, 12);
-    let subResults: Array<{ targetCourseId: string; name: string; data?: { folders?: Array<{ name?: string }>; classes?: Array<Record<string, unknown>> } } | null> = [];
-
-    if (topFolders.length === 0 && rawClasses.length === 0 && COMBO_SUB_BATCH_MAP[courseId]) {
-      const subRoots = await Promise.all(
-        COMBO_SUB_BATCH_MAP[courseId].slice(0, 6).map(async (subCid) => {
-          const subRoot = await fetchFolderJson(subCid, []);
-          return { subCid, data: subRoot?.data };
-        })
-      );
-      const subTargets: Array<{ targetCourseId: string; name: string }> = [];
-      for (const sr of subRoots) {
-        if (!sr.data) continue;
-        if (Array.isArray(sr.data.classes)) rawClasses.push(...sr.data.classes);
-        for (const f of (sr.data.folders || []).slice(0, 2)) {
-          if (f.name) subTargets.push({ targetCourseId: sr.subCid, name: f.name });
-        }
-      }
-      subResults = await Promise.all(
-        subTargets.slice(0, 10).map(async (t) => {
-          const sub = await fetchFolderJson(t.targetCourseId, [t.name]);
-          return { targetCourseId: t.targetCourseId, name: t.name, data: sub?.data };
-        })
-      );
-    } else {
-      subResults = await Promise.all(
-        topFolders.map(async (f) => {
-          if (!f.name) return null;
-          const sub = await fetchFolderJson(courseId, [f.name]);
-          return { targetCourseId: courseId, name: f.name, data: sub?.data };
-        })
-      );
+    if (todayRes && todayRes.ok) {
+      const tj = (await todayRes.json().catch(() => null)) as {
+        data?: { classes?: VidyagramClassObj[] };
+        classes?: VidyagramClassObj[];
+      } | null;
+      collectClasses(tj?.data?.classes || tj?.classes || [], true);
     }
 
-    const nestedTargets: Array<{ targetCourseId: string; path: [string, string] }> = [];
-    for (const sub of subResults) {
-      if (!sub?.data) continue;
-      if (Array.isArray(sub.data.classes) && sub.data.classes.length > 0) {
-        rawClasses.push(...sub.data.classes);
-      } else if (Array.isArray(sub.data.folders) && sub.data.folders.length > 0) {
-        for (const nf of sub.data.folders.slice(0, 3)) {
-          if (nf.name) nestedTargets.push({ targetCourseId: sub.targetCourseId, path: [sub.name, nf.name] });
-        }
+    if (prevRes && prevRes.ok) {
+      const pj = (await prevRes.json().catch(() => null)) as {
+        data?: { classes?: VidyagramClassObj[] };
+        classes?: VidyagramClassObj[];
+      } | null;
+      collectClasses(pj?.data?.classes || pj?.classes || [], false);
+    }
+
+    // Fallback to folder root classes if class-tabs yielded nothing
+    if (live.length === 0 && recent.length === 0) {
+      const folderRes = await fetchWithTimeout(
+        `${VIDYAGRAM_API_BASE}/courses/${encodeURIComponent(courseId)}/folder?userId=${encodeURIComponent(session.userId)}`,
+        { headers: buildAuthHeaders(session) },
+        10000
+      ).catch(() => null);
+      if (folderRes && folderRes.ok) {
+        const fj = (await folderRes.json().catch(() => null)) as {
+          data?: { classes?: VidyagramClassObj[] };
+        } | null;
+        collectClasses(fj?.data?.classes || [], false);
       }
     }
 
-    if (nestedTargets.length > 0) {
-      const nestedResults = await Promise.all(
-        nestedTargets.slice(0, 10).map((t) => fetchFolderJson(t.targetCourseId, t.path))
-      );
-      for (const nr of nestedResults) {
-        if (nr?.data?.classes) {
-          rawClasses.push(...nr.data.classes);
-        }
-      }
-    }
-
-    const seenVideoIds = new Set<string>();
-    const seenTestIds = new Set<string>();
-    const liveItems: Array<Record<string, unknown>> = [];
-    const allVideoItems: Array<Record<string, unknown> & { _sortTs: number }> = [];
     const tests: Array<{
       id: string;
       title: string;
@@ -2058,658 +1539,495 @@ app.get('/api/course_extras', async (req: Request, res: Response) => {
       classId?: string;
     }> = [];
 
-    for (const cls of rawClasses) {
-      const videoId = String(cls.classId || cls._id || cls.courseClassId || '').trim();
-      if (!videoId || seenVideoIds.has(videoId)) continue;
-      seenVideoIds.add(videoId);
-
-      const clsCourseId = String(cls.course || courseId).trim();
-      const ytRaw = String(cls.class_link || cls.link || '').trim();
-      const isYt = Boolean(cls.isYoutubeRedirect) || /youtube\.com|youtu\.be/i.test(ytRaw);
-      const clsTitle = String(cls.title || 'Untitled Lecture').trim();
-
-      const rawPdfs = Array.isArray(cls.classPdf) ? (cls.classPdf as Array<Record<string, unknown>>) : [];
-      const attachedPdfs = rawPdfs
-        .map((p) => {
-          const pdfId = String(p.id || p.pdfId || p._id || '').trim();
-          if (!pdfId) return null;
-          const pdfTitle = String(p.title || p.fileName || p.name || 'Class Notes').trim();
-          const pdfLink = `${UPSTREAM_BASE}/play.php?type=pdf&course_id=${encodeURIComponent(clsCourseId)}&class_id=${encodeURIComponent(videoId)}&pdf_id=${encodeURIComponent(pdfId)}`;
-          const asset = p.asset as { sizeBytes?: number } | undefined;
-          return { id: pdfId, title: pdfTitle, pdf_link: pdfLink, sizeBytes: asset?.sizeBytes || 0 };
-        })
-        .filter((x): x is NonNullable<typeof x> => x !== null);
-
-      const firstPdfUrl = attachedPdfs[0]?.pdf_link || '';
-      classMetaCache.set(`${clsCourseId}_${videoId}`, {
-        title: clsTitle,
-        ytUrl: isYt ? ytRaw : '',
-        pdfUrl: firstPdfUrl
-      });
-
-      const streamStatus = String(cls.streamStatus || '').toLowerCase();
-      const isUpcoming = streamStatus === 'upcoming' || (cls.hasPlayback === false && !isYt && !ytRaw);
-      const isLiveNow = !isUpcoming && streamStatus === 'live';
-
-      const dateStr = String(cls.startDate || cls.addedAt || cls.classCreatedAt || '');
-      const sortTs = dateStr ? new Date(dateStr).getTime() || 0 : 0;
-
-      const normalized = {
-        id: videoId,
-        course_id: clsCourseId,
-        Title: clsTitle,
-        title: clsTitle,
-        material_type: 'VIDEO',
-        type: 'VIDEO',
-        thumbnail: wrapImgProxy(String(cls.image || '')),
-        duration: '',
-        duration_in_secs: String(cls.duration || 0),
-        event_date: dateStr,
-        teacherName: String(cls.teacherName || ''),
-        pdf_link: firstPdfUrl,
-        class_pdfs: attachedPdfs,
-        live_status: isLiveNow ? 1 : isUpcoming ? 2 : 0,
-        _sortTs: sortTs
-      };
-
-      if (isLiveNow || isUpcoming) {
-        liveItems.push(normalized);
-      }
-      allVideoItems.push(normalized);
-
-      const rawTests = Array.isArray(cls.classTest) ? (cls.classTest as Array<Record<string, unknown>>) : [];
+    if (testsRes && testsRes.ok) {
+      const testsJson = (await testsRes.json().catch(() => null)) as {
+        data?: Array<Record<string, unknown>> | { series?: Array<Record<string, unknown>>; tests?: Array<Record<string, unknown>> };
+      } | null;
+      const rawTests = Array.isArray(testsJson?.data)
+        ? testsJson.data
+        : Array.isArray((testsJson?.data as { series?: Array<Record<string, unknown>> } | undefined)?.series)
+        ? ((testsJson?.data as { series?: Array<Record<string, unknown>> }).series || [])
+        : Array.isArray((testsJson?.data as { tests?: Array<Record<string, unknown>> } | undefined)?.tests)
+        ? ((testsJson?.data as { tests?: Array<Record<string, unknown>> }).tests || [])
+        : [];
       for (const t of rawTests) {
-        const tid = String(t.id || t._id || '').trim();
-        if (!tid || seenTestIds.has(tid)) continue;
-        seenTestIds.add(tid);
+        const tid = String(t.seriesId || t.id || t._id || '').trim();
+        if (!tid) continue;
         tests.push({
           id: tid,
-          title: String(t.title || t.name || t.series_name || 'Practice Test').trim(),
-          questions: Number(t.totalquestion || t.totalQuestion || 0),
-          marks: Number(t.marks || 0),
-          durationMins: Number(t.series_time || 0),
-          classTitle: clsTitle,
-          classId: videoId
+          title: String(t.title || t.series_name || t.name || 'Practice Test'),
+          questions: Number(t.totalQuestions || t.questions || t.questionCount || 0),
+          marks: Number(t.totalMarks || t.marks || 0),
+          durationMins: Number(t.duration || t.durationMins || t.time || 0),
+          classTitle: t.classTitle ? String(t.classTitle) : undefined,
+          classId: t.classId ? String(t.classId) : undefined
         });
       }
     }
 
-    allVideoItems.sort((a, b) => b._sortTs - a._sortTs);
-    const recent = allVideoItems.slice(0, 25).map(({ _sortTs: _unused, ...rest }) => rest);
-
-    const payload = { live: liveItems, recent, tests };
-    cache.set(cacheKey, { time: Date.now(), data: payload });
-    return res.json(payload);
-  } catch (err: unknown) {
-    const error = err as Error;
-    console.error('Error in course_extras:', error.message);
-    return res.status(500).json({ live: [], recent: [], tests: [], error: error.message });
+    return res.json({ live, recent: recent.slice(0, 30), tests });
+  } catch {
+    return res.json({ live: [], recent: [], tests: [] });
   }
 });
 
-function buildCandidateCoursePools(
-  primaryCourseId: string,
-  rawCourseId?: string
-): { priorityIds: string[]; catalogIds: string[] } {
-  const exclude = new Set<string>([primaryCourseId]);
-  if (rawCourseId) exclude.add(rawCourseId);
+async function detectStreamType(streamUrl: string): Promise<'hls' | 'mp4'> {
+  if (/\.m3u8(\?|#|$)/i.test(streamUrl)) return 'hls';
+  if (/\.(mp4|webm|mkv|mov)(\?|#|$)/i.test(streamUrl)) return 'mp4';
 
-  const prioritySet = new Set<string>();
-  const addPriority = (cid?: string) => {
-    const clean = String(cid || '').trim();
-    if (!clean || exclude.has(clean) || isCourseMarkedExpired(clean)) return;
-    prioritySet.add(clean);
-  };
-
-  for (const alias of resolvedCourseAliases.get(primaryCourseId) || []) addPriority(alias);
-  if (rawCourseId) {
-    for (const alias of resolvedCourseAliases.get(rawCourseId) || []) addPriority(alias);
-  }
-  for (const cid of COURSE_FALLBACK_PRIORITIES[primaryCourseId] || []) addPriority(cid);
-  for (const cid of COMBO_SUB_BATCH_MAP[primaryCourseId] || []) addPriority(cid);
-
-  // Also add general high-coverage working courses to priority tier
-  const generalFallbacks = [
-    '6ae53b691715d599260b8607',
-    '6ad5fa4c308a95d039c360fe',
-    '6ad5f983308a95d039c2f175',
-    '6ad5faa0308a95d039c38b1f',
-    '6af226f677293308179d84d1',
-    '6ad5faa0308a95d039c38bf5',
-    '6af60685ffad9f2e8208e587'
-  ];
-  for (const cid of generalFallbacks) addPriority(cid);
-
-  const catalogIds: string[] = [];
-  const { newList } = readPublicBatchesFile();
-  for (const b of newList) {
-    const cid = String(b.id || '').trim();
-    if (!/^[a-f0-9]{24}$/i.test(cid)) continue;
-    if (exclude.has(cid) || prioritySet.has(cid) || isCourseMarkedExpired(cid)) continue;
-    catalogIds.push(cid);
-  }
-
-  return {
-    priorityIds: Array.from(prioritySet),
-    catalogIds
-  };
+  try {
+    const probe = await fetchWithTimeout(
+      streamUrl,
+      {
+        method: 'GET',
+        headers: {
+          'User-Agent': UPSTREAM_HEADERS['User-Agent'],
+          Origin: VIDYAGRAM_SITE_URL,
+          Referer: `${VIDYAGRAM_SITE_URL}/`,
+          Range: 'bytes=0-255'
+        }
+      },
+      5000
+    );
+    const ct = (probe.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('mpegurl') || ct.includes('m3u8')) {
+      try {
+        await probe.body?.cancel();
+      } catch {}
+      return 'hls';
+    }
+    if (ct.startsWith('video/')) {
+      try {
+        await probe.body?.cancel();
+      } catch {}
+      return 'mp4';
+    }
+    const text = await probe.text().catch(() => '');
+    if (text.trimStart().startsWith('#EXTM3U')) return 'hls';
+  } catch {}
+  return 'hls';
 }
 
-interface UpstreamPlayJson {
-  state?: number;
-  msg?: string;
-  title?: string;
-  name?: string;
-  fileName?: string;
-  url?: string;
-  streamUrl?: string;
-  stream_url?: string;
-  hlsUrl?: string;
-  playbackUrl?: string;
-  videoUrl?: string;
-  data?: {
-    url?: string;
-    title?: string;
-    name?: string;
-    fileName?: string;
-    videoUrl?: string;
-    hlsUrl?: string;
-    playbackUrl?: string;
-    streamUrl?: string;
-    stream_url?: string;
-  };
-}
-
-function extractStreamUrlFromPlayJson(json?: UpstreamPlayJson | null): string {
-  if (!json) return '';
-  return String(
-    json.data?.url ||
-      json.data?.hlsUrl ||
-      json.data?.playbackUrl ||
-      json.data?.videoUrl ||
-      json.data?.streamUrl ||
-      json.data?.stream_url ||
-      json.url ||
-      json.hlsUrl ||
-      json.playbackUrl ||
-      json.videoUrl ||
-      json.streamUrl ||
-      json.stream_url ||
-      ''
-  ).trim();
-}
-
-function buildPlayHeadersAndParams(session: SessionRecord | null): {
-  headers: Record<string, string>;
-  extraParams: Record<string, string>;
-} {
-  const headers: Record<string, string> = { ...UPSTREAM_HEADERS };
-  const extraParams: Record<string, string> = {};
-  if (session?.token) {
-    headers['X-Auth-Token'] = session.token;
-    headers['Authorization'] = `Bearer ${session.token}`;
-    extraParams.token = session.token;
-  }
-  if (session?.userId && /^[a-f0-9]{24}$/i.test(session.userId)) {
-    extraParams.user_id = session.userId;
-  }
-  return { headers, extraParams };
-}
-
-// API: Video Details & Stream URL resolution
+// API: Lecture playback stream resolution via GET /api/classes/:classId/playback
 app.get(['/api/video_details', '/get/fetchVideoDetailsById'], async (req: Request, res: Response) => {
-  const rawCourseId = String(req.query.course_id || '').trim();
-  const videoId = String(req.query.video_id || '').trim();
+  const session = resolveSessionFromReq(req);
+  if (!session) {
+    return res.status(401).json({ success: false, sessionExpired: true, error: 'Please sign in with your Vidyagram ID and password first.' });
+  }
 
-  if (!rawCourseId || !videoId) {
+  const valid = await refreshSessionTokenIfNeeded(session);
+  if (!valid) {
+    return res.status(401).json({ success: false, sessionExpired: true, error: 'Session expired. Please sign in again.' });
+  }
+
+  const courseId = String(req.query.course_id || '').trim();
+  const videoId = String(req.query.video_id || '').trim();
+  const forceRefresh = req.query.force === '1';
+  if (!courseId || !videoId) {
     return res.status(400).json({ success: false, error: 'course_id and video_id are required' });
   }
 
-  const session = resolveSessionFromReq(req);
-  const courseId = await resolveCourseId(rawCourseId);
-  const cacheKey = `video_${courseId}_${videoId}`;
-  const cached = cache.get(cacheKey);
-  if (cached && Date.now() - cached.time < VIDEO_CACHE_TTL) {
-    return res.json(cached.data);
-  }
-
-  const meta = classMetaCache.get(`${courseId}_${videoId}`) || classMetaCache.get(`${rawCourseId}_${videoId}`);
-
-  // If class has a direct YouTube link cached from folder metadata
+  const meta = classMetaCache.get(`${courseId}_${videoId}`);
   if (meta?.ytUrl) {
     const ytId = extractYoutubeId(meta.ytUrl);
     if (ytId) {
-      const payload = {
+      return res.json({
         success: true,
         video_id: videoId,
         course_id: courseId,
-        title: meta.title || 'YouTube Class',
+        title: meta.title || 'Lecture Video',
+        stream_type: 'youtube',
         decoded_video_link: ytId,
         decoded_pdf_link: meta.pdfUrl || null
-      };
-      cache.set(cacheKey, { time: Date.now(), data: payload });
-      return res.json(payload);
-    }
-  }
-
-  try {
-    const tryPlayPhp = async (cid: string, useSessionAuth = false) => {
-      const params = new URLSearchParams({
-        course_id: cid,
-        video_id: videoId
       });
-      let headers: Record<string, string> = { ...UPSTREAM_HEADERS };
-      if (useSessionAuth && session) {
-        const auth = buildPlayHeadersAndParams(session);
-        headers = auth.headers;
-        for (const [k, v] of Object.entries(auth.extraParams)) {
-          params.set(k, v);
-        }
-      }
-      const targetUrl = `${UPSTREAM_BASE}/play.php?${params.toString()}`;
-      const r = await fetchWithTimeout(targetUrl, { headers }, 8000);
-      const j = (await r.json().catch(() => null)) as UpstreamPlayJson | null;
-      if (r.status === 401 || j?.state === 401) {
-        if (!useSessionAuth) {
-          expiredCourseMap.set(cid, Date.now());
-        }
-      }
-      const streamUrl = r.ok && (!j?.state || j.state === 200) ? extractStreamUrlFromPlayJson(j) : '';
-      return {
-        ok: Boolean(streamUrl),
-        status: j?.state || r.status,
-        msg: j?.msg || '',
-        json: j,
-        streamUrl,
-        courseId: cid
-      };
-    };
-
-    let winning = await tryPlayPhp(courseId, Boolean(session?.token));
-    if (!winning.ok && session?.token) {
-      winning = await tryPlayPhp(courseId, false);
     }
-    if (!winning.ok && rawCourseId !== courseId) {
-      const alt = await tryPlayPhp(rawCourseId, false);
-      if (alt.ok) winning = alt;
-    }
-
-    // Fallback to sibling/working courses when primary course returned 401/403/404
-    if (!winning.ok && (winning.status === 401 || winning.status === 403 || winning.status === 404 || winning.status === 0)) {
-      const { priorityIds, catalogIds } = buildCandidateCoursePools(courseId, rawCourseId);
-      const probeInBatches = async (ids: string[], batchSize: number) => {
-        for (let i = 0; i < ids.length; i += batchSize) {
-          const chunk = ids.slice(i, i + batchSize);
-          const results = await Promise.all(
-            chunk.map((cid) => tryPlayPhp(cid, false).catch(() => null))
-          );
-          const hit = results.find((r) => r && r.ok);
-          if (hit) return hit;
-        }
-        return null;
-      };
-
-      const priorityHit = await probeInBatches(priorityIds, 5);
-      if (priorityHit) {
-        winning = priorityHit;
-      } else {
-        const catalogHit = await probeInBatches(catalogIds, 8);
-        if (catalogHit) {
-          winning = catalogHit;
-        }
-      }
-    }
-
-    if (!winning.ok || !winning.streamUrl) {
-      const errStatus = winning.status === 401 || winning.status === 403 || winning.status === 404 ? winning.status : 502;
-      const errMsg =
-        winning.status === 401
-          ? 'Upstream token expired for this batch and no mirror stream was found. Sign in with an enrolled Vidyagram account or try another lecture.'
-          : winning.msg || `Upstream returned ${winning.status || 'error'}`;
-      return res.status(errStatus).json({ success: false, error: errMsg });
-    }
-
-    if (winning.courseId !== courseId) {
-      recordWorkingAlias(courseId, winning.courseId);
-    }
-
-    const streamUrl = winning.streamUrl;
-    const json = winning.json;
-    const ytId = /youtube\.com|youtu\.be/i.test(streamUrl) ? extractYoutubeId(streamUrl) : '';
-    const title = meta?.title || json?.data?.title || json?.title || json?.data?.name || json?.name || 'Lecture Video';
-
-    const payload = ytId
-      ? {
-          success: true,
-          video_id: videoId,
-          course_id: courseId,
-          title,
-          decoded_video_link: ytId,
-          decoded_pdf_link: meta?.pdfUrl || null
-        }
-      : {
-          success: true,
-          video_id: videoId,
-          course_id: courseId,
-          title,
-          decoded_video_link: streamUrl,
-          file_link: streamUrl,
-          qualities: [{ quality: 'Auto (HLS)', url: streamUrl }],
-          decoded_pdf_link: meta?.pdfUrl || null
-        };
-
-    cache.set(cacheKey, { time: Date.now(), data: payload });
-    return res.json(payload);
-  } catch (err: unknown) {
-    const error = err as Error;
-    console.error('Error in video_details:', error.message);
-    res.status(500).json({ success: false, error: error.message });
   }
-});
 
-// API: Proxy Thumbnails & Course Images (avoids CDN Referer hotlink 403s)
-app.get('/api/img_proxy', async (req: Request, res: Response) => {
-  const rawUrl = req.query.url as string;
-  if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
-    return res.status(400).send('Invalid url parameter');
+  const playbackKey = `${session.userId}_${videoId}`;
+  const cachedPlayback = !forceRefresh ? playbackCache.get(playbackKey) : undefined;
+  if (cachedPlayback && cachedPlayback.expiresAtMs - 60_000 > Date.now()) {
+    return res.json({
+      success: true,
+      video_id: videoId,
+      course_id: courseId,
+      title: meta?.title || cachedPlayback.title || 'Lecture Video',
+      stream_type: cachedPlayback.streamType,
+      decoded_video_link: cachedPlayback.streamUrl,
+      file_link: cachedPlayback.streamUrl,
+      qualities: [{ quality: 'Auto', url: cachedPlayback.streamUrl }],
+      decoded_pdf_link: meta?.pdfUrl || null
+    });
   }
 
   try {
-    const response = await fetch(rawUrl, {
-      headers: {
-        'User-Agent': UPSTREAM_HEADERS['User-Agent'],
-        'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8'
+    const upstream = await fetchVidyagramWith401Retry(
+      session,
+      `${VIDYAGRAM_API_BASE}/classes/${encodeURIComponent(videoId)}/playback`,
+      (headers) => ({ headers }),
+      { timeoutMs: 12000, maxRetries: 3, label: 'vidyagram/playback', logTextBody: false }
+    );
+
+    if (upstream.status === 503) {
+      const retryAfter = upstream.headers.get('retry-after');
+      if (retryAfter) res.setHeader('Retry-After', retryAfter);
+      return res.status(503).json({
+        success: false,
+        error: 'Vidyagram lecture server returned 503 (Service Temporarily Unavailable). Please wait a moment and try again.'
+      });
+    }
+
+    const j = (await upstream.json().catch(() => null)) as {
+      state?: number;
+      msg?: string;
+      message?: string;
+      url?: string;
+      data?: { url?: string; expiresAt?: string; title?: string };
+    } | null;
+
+    if (isUpstreamUnauthorized(upstream.status, j)) {
+      invalidateSession(session);
+      return res.status(401).json({
+        success: false,
+        sessionExpired: true,
+        error: j?.msg || j?.message || 'Session has been terminated. Please login again.'
+      });
+    }
+
+    let streamUrl = String(j?.data?.url || j?.url || '').trim();
+
+    if ((!upstream.ok || !streamUrl) && meta?.directUrl) {
+      streamUrl = meta.directUrl;
+    }
+
+    if (!streamUrl) {
+      if (!j) {
+        return res.status(502).json({
+          success: false,
+          error: `Vidyagram playback server returned status ${upstream.status}.`
+        });
       }
+      const errStatus = upstream.status === 403 ? 403 : upstream.status === 404 ? 404 : 502;
+      return res.status(errStatus).json({
+        success: false,
+        error: j.msg || j.message || `Vidyagram returned status ${j.state || upstream.status}`
+      });
+    }
+
+    const ytId = /youtube\.com|youtu\.be/i.test(streamUrl) ? extractYoutubeId(streamUrl) : '';
+    const title = meta?.title || j?.data?.title || 'Lecture Video';
+
+    if (ytId) {
+      return res.json({
+        success: true,
+        video_id: videoId,
+        course_id: courseId,
+        title,
+        stream_type: 'youtube',
+        decoded_video_link: ytId,
+        decoded_pdf_link: meta?.pdfUrl || null
+      });
+    }
+
+    const streamType = await detectStreamType(streamUrl);
+    let expiresAtMs = Date.now() + 10 * 60 * 1000;
+    if (j?.data?.expiresAt) {
+      const parsedExp = Date.parse(j.data.expiresAt);
+      if (!Number.isNaN(parsedExp)) expiresAtMs = parsedExp;
+    } else {
+      try {
+        const expParam = Number(new URL(streamUrl).searchParams.get('expires') || 0);
+        if (expParam > 0) {
+          expiresAtMs = expParam < 1e12 ? expParam * 1000 : expParam;
+        }
+      } catch {}
+    }
+    playbackCache.set(playbackKey, { streamUrl, streamType, title, expiresAtMs });
+
+    return res.json({
+      success: true,
+      video_id: videoId,
+      course_id: courseId,
+      title,
+      stream_type: streamType,
+      decoded_video_link: streamUrl,
+      file_link: streamUrl,
+      qualities: [{ quality: 'Auto', url: streamUrl }],
+      decoded_pdf_link: meta?.pdfUrl || null
     });
-
-    if (!response.ok) {
-      return res.status(response.status).send('Image fetch failed');
-    }
-
-    const ct = response.headers.get('content-type') || 'image/jpeg';
-    if (!ct.startsWith('image/')) {
-      return res.status(404).send('Not an image');
-    }
-
-    res.setHeader('Content-Type', ct);
-    res.setHeader('Cache-Control', 'public, max-age=86400');
-    res.setHeader('Access-Control-Allow-Origin', '*');
-
-    const buffer = Buffer.from(await response.arrayBuffer());
-    return res.end(buffer);
   } catch (err: unknown) {
     const error = err as Error;
-    console.error('Error in img proxy:', error.message);
-    return res.status(500).send('Image proxy failure');
+    return res.status(502).json({ success: false, error: error.message || 'Failed to resolve lecture playback.' });
   }
 });
 
-// API: Proxy PDF / Notes (resolves play.php?type=pdf JSON -> signed CDN PDF binary with sibling fallback)
+// API: PDF access & proxy using ONLY the logged-in user's session
 app.get(['/api/pdf_proxy', '/pdf'], async (req: Request, res: Response) => {
+  const session = resolveSessionFromReq(req);
+  if (!session) {
+    return res.status(401).json({ sessionExpired: true, error: 'Please sign in with your Vidyagram ID and password first.' });
+  }
+
+  const valid = await refreshSessionTokenIfNeeded(session);
+  if (!valid) {
+    return res.status(401).json({ sessionExpired: true, error: 'Session expired. Please sign in again.' });
+  }
+
   const rawUrl = String(req.query.url || '').trim();
   if (!rawUrl) {
     return res.status(400).json({ error: 'Missing url parameter' });
   }
 
-  const session = resolveSessionFromReq(req);
-
   try {
     let targetPdfUrl = rawUrl;
-    let fileName = 'l2r_study_notes.pdf';
+    let fileName = 'vidyagram_notes.pdf';
 
-    // If URL is a Vidyagram play.php?type=pdf resolver, resolve the signed CDN PDF URL first
-    if (rawUrl.includes('play.php') && rawUrl.includes('type=pdf')) {
-      const parsedPlay = new URL(rawUrl, UPSTREAM_BASE);
-      const rawCourseId = parsedPlay.searchParams.get('course_id') || '';
-      const classId = parsedPlay.searchParams.get('class_id') || '';
-      const pdfId = parsedPlay.searchParams.get('pdf_id') || '';
-      const courseId = rawCourseId ? await resolveCourseId(rawCourseId) : '';
-
-      const tryResolvePdf = async (cid: string, includeClassId: boolean, useSessionAuth = false) => {
-        const q = new URLSearchParams({
-          type: 'pdf',
-          course_id: cid,
-          pdf_id: pdfId
-        });
-        if (includeClassId && classId) {
-          q.set('class_id', classId);
-        }
-        let headers: Record<string, string> = { ...UPSTREAM_HEADERS };
-        if (useSessionAuth && session) {
-          const auth = buildPlayHeadersAndParams(session);
-          headers = auth.headers;
-          for (const [k, v] of Object.entries(auth.extraParams)) {
-            q.set(k, v);
-          }
-        }
-        const r = await fetchWithTimeout(`${UPSTREAM_BASE}/play.php?${q.toString()}`, { headers }, 8000);
-        const j = (await r.json().catch(() => null)) as UpstreamPlayJson | null;
-        if (r.status === 401 || j?.state === 401) {
-          if (!useSessionAuth) {
-            expiredCourseMap.set(cid, Date.now());
-          }
-        }
-        const resolved = r.ok && (!j?.state || j.state === 200) ? String(j?.data?.url || j?.url || '').trim() : '';
-        return {
-          ok: Boolean(resolved),
-          status: j?.state || r.status,
-          msg: j?.msg || '',
-          resolved,
-          fileName: j?.data?.fileName || j?.fileName || '',
-          courseId: cid
-        };
-      };
-
-      if (!pdfId || !courseId) {
-        const resolveRes = await fetchWithTimeout(rawUrl, { headers: UPSTREAM_HEADERS }, 8000);
-        if (!resolveRes.ok) {
-          return res.status(resolveRes.status).json({ error: `Failed to resolve PDF: ${resolveRes.statusText}` });
-        }
-        const resolveJson = (await resolveRes.json().catch(() => ({}))) as UpstreamPlayJson;
-        const resolved = resolveJson.data?.url || resolveJson.url || '';
-        if (!resolved) {
-          return res.status(404).json({ error: resolveJson.msg || 'PDF link not available' });
-        }
-        targetPdfUrl = resolved;
-        fileName = resolveJson.data?.fileName || resolveJson.fileName || fileName;
-      } else {
-        let winning = await tryResolvePdf(courseId, Boolean(classId), Boolean(session?.token));
-        if (!winning.ok && session?.token) {
-          winning = await tryResolvePdf(courseId, Boolean(classId), false);
-        }
-        if (!winning.ok && classId) {
-          const noClassAttempt = await tryResolvePdf(courseId, false, false);
-          if (noClassAttempt.ok) winning = noClassAttempt;
-        }
-        if (!winning.ok && rawCourseId && rawCourseId !== courseId) {
-          const alt = await tryResolvePdf(rawCourseId, Boolean(classId), false);
-          if (alt.ok) winning = alt;
-        }
-
-        if (!winning.ok && (winning.status === 401 || winning.status === 403 || winning.status === 404 || winning.status === 0)) {
-          const { priorityIds, catalogIds } = buildCandidateCoursePools(courseId, rawCourseId);
-          const probePdfInBatches = async (ids: string[], batchSize: number) => {
-            for (let i = 0; i < ids.length; i += batchSize) {
-              const chunk = ids.slice(i, i + batchSize);
-              const results = await Promise.all(
-                chunk.map(async (cid) => {
-                  const res1 = await tryResolvePdf(cid, Boolean(classId), false).catch(() => null);
-                  if (res1?.ok) return res1;
-                  if (classId && res1?.status === 404) {
-                    const res2 = await tryResolvePdf(cid, false, false).catch(() => null);
-                    if (res2?.ok) return res2;
-                  }
-                  return null;
-                })
-              );
-              const hit = results.find((r) => r && r.ok);
-              if (hit) return hit;
-            }
-            return null;
-          };
-
-          const priorityHit = await probePdfInBatches(priorityIds, 5);
-          if (priorityHit) {
-            winning = priorityHit;
-          } else {
-            const catalogHit = await probePdfInBatches(catalogIds, 8);
-            if (catalogHit) {
-              winning = catalogHit;
-            }
-          }
-        }
-
-        if (!winning.ok || !winning.resolved) {
-          const errStatus = winning.status === 401 || winning.status === 403 || winning.status === 404 ? winning.status : 502;
-          const errMsg =
-            winning.status === 401
-              ? 'Upstream token expired for this batch and no mirror PDF was found. Sign in with an enrolled Vidyagram account or try another note.'
-              : winning.msg || 'PDF link not available';
-          return res.status(errStatus).json({ error: errMsg });
-        }
-
-        if (winning.courseId !== courseId) {
-          recordWorkingAlias(courseId, winning.courseId);
-        }
-        targetPdfUrl = winning.resolved;
-        if (winning.fileName) fileName = winning.fileName;
+    if (rawUrl.startsWith(VIDYAGRAM_API_BASE) && rawUrl.endsWith('/access')) {
+      const upstream = await fetchVidyagramWith401Retry(
+        session,
+        rawUrl,
+        (headers) => ({ headers }),
+        { timeoutMs: 12000, maxRetries: 3, label: 'vidyagram/pdf_access', logTextBody: true }
+      );
+      if (upstream.status === 503) {
+        return res.status(503).json({ error: 'Vidyagram PDF server returned 503. Please try again in a moment.' });
       }
+      const j = (await upstream.json().catch(() => null)) as {
+        state?: number;
+        msg?: string;
+        message?: string;
+        data?: { url?: string; fileName?: string };
+      } | null;
+      if (isUpstreamUnauthorized(upstream.status, j)) {
+        invalidateSession(session);
+        return res.status(401).json({
+          sessionExpired: true,
+          error: j?.msg || j?.message || 'Session has been terminated. Please login again.'
+        });
+      }
+      const resolved = String(j?.data?.url || '').trim();
+      if (!upstream.ok || !resolved) {
+        return res.status(upstream.status === 403 ? 403 : 404).json({
+          error: j?.msg || 'PDF link not available for this account.'
+        });
+      }
+      targetPdfUrl = resolved;
+      fileName = j?.data?.fileName || fileName;
     }
 
-    const response = await fetchWithTimeout(
+    const pdfRes = await fetchWith503Retry(
       targetPdfUrl,
-      {
-        headers: {
-          'User-Agent': UPSTREAM_HEADERS['User-Agent'],
-          'Referer': `${UPSTREAM_BASE}/`
-        }
-      },
-      25000
+      { headers: { 'User-Agent': UPSTREAM_HEADERS['User-Agent'], Referer: `${VIDYAGRAM_SITE_URL}/` } },
+      { timeoutMs: 25000, maxRetries: 3, label: 'vidyagram/pdf_file', logTextBody: false }
     );
 
-    if (!response.ok) {
-      return res.status(response.status).json({ error: `Failed to fetch PDF: ${response.statusText}` });
+    if (pdfRes.status === 503) {
+      return res.status(503).json({ error: 'Vidyagram PDF file server returned 503. Please try again in a moment.' });
+    }
+    if (!pdfRes.ok) {
+      return res.status(pdfRes.status).json({ error: `Failed to fetch PDF (${pdfRes.status})` });
     }
 
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `inline; filename="${fileName.replace(/"/g, '')}"`);
-    res.setHeader('Cache-Control', 'public, max-age=86400');
-    res.setHeader('Access-Control-Allow-Origin', '*');
-
-    const arrayBuffer = await response.arrayBuffer();
-    const buffer = Buffer.from(arrayBuffer);
-    res.end(buffer);
+    const buf = Buffer.from(await pdfRes.arrayBuffer());
+    return res.end(buf);
   } catch (err: unknown) {
     const error = err as Error;
-    console.error('Error in pdf proxy:', error.message);
-    res.status(500).json({ error: `Error fetching PDF: ${error.message}` });
+    return res.status(502).json({ error: error.message || 'Failed to load PDF.' });
   }
 });
 
-// API: Video & Segment Proxy (supports HLS playlists + binary .ts/.m4s segments via hlsproxy.php)
+// API: Streaming HLS/MP4 proxy with Range support & signed token forwarding (requires active session)
 app.get(['/video', '/api/video_proxy'], async (req: Request, res: Response) => {
-  const rawUrl = req.query.url as string;
-  if (!rawUrl) {
-    return res.status(400).send('Missing url parameter');
+  const session = resolveSessionFromReq(req);
+  if (!session) {
+    return res.status(401).send('Please sign in first.');
   }
 
+  const rawUrl = String(req.query.url || '').trim();
+  if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
+    return res.status(400).send('Valid stream url parameter is required');
+  }
+
+  const clientAbort = new AbortController();
+  const onResClose = () => {
+    if (!res.writableEnded) clientAbort.abort();
+  };
+  res.on('close', onResClose);
+
   try {
-    const clientHeaders: Record<string, string> = {
-      'User-Agent': (req.headers['user-agent'] as string) || UPSTREAM_HEADERS['User-Agent'],
-      'Referer': `${UPSTREAM_BASE}/`
+    // Always present one consistent single-viewer identity to Vidyagram & its video CDN
+    const baseHeaders: Record<string, string> = {
+      'User-Agent': UPSTREAM_HEADERS['User-Agent'],
+      Origin: VIDYAGRAM_SITE_URL,
+      Referer: `${VIDYAGRAM_SITE_URL}/`
     };
     if (req.headers.range) {
-      clientHeaders.Range = req.headers.range as string;
+      baseHeaders.Range = req.headers.range as string;
     }
 
-    const upstreamProxyUrl = rawUrl.startsWith(`${UPSTREAM_BASE}/hlsproxy.php`)
-      ? rawUrl
-      : `${UPSTREAM_BASE}/hlsproxy.php?url=${encodeURIComponent(rawUrl)}`;
+    let response = await fetchWith503Retry(
+      rawUrl,
+      { headers: baseHeaders },
+      { timeoutMs: 20000, maxRetries: 3, label: 'video_proxy', logTextBody: false, signal: clientAbort.signal }
+    );
 
-    let response = await fetch(upstreamProxyUrl, { headers: clientHeaders });
-
-    // Fallback: direct fetch if hlsproxy returned error
-    if (!response.ok && upstreamProxyUrl !== rawUrl) {
-      response = await fetch(rawUrl, { headers: clientHeaders });
+    // Some storage CDNs reject requests carrying an unexpected Origin/Referer with 403
+    if (response.status === 403) {
+      try {
+        await response.body?.cancel();
+      } catch {}
+      const plainHeaders: Record<string, string> = {
+        'User-Agent': baseHeaders['User-Agent']
+      };
+      if (baseHeaders.Range) plainHeaders.Range = baseHeaders.Range;
+      response = await fetchWith503Retry(
+        rawUrl,
+        { headers: plainHeaders },
+        { timeoutMs: 20000, maxRetries: 1, label: 'video_proxy_no_ref', logTextBody: false, signal: clientAbort.signal }
+      );
     }
 
     if (!response.ok) {
-      return res.status(response.status).send('Video stream error');
+      const retryAfter = response.headers.get('retry-after');
+      if (retryAfter) res.setHeader('Retry-After', retryAfter);
+      try {
+        await response.body?.cancel();
+      } catch {}
+      if (response.status === 503) {
+        return res.status(503).send('Vidyagram video server returned 503 (Service Temporarily Unavailable). Please try again in a moment.');
+      }
+      return res.status(response.status).send(`Video stream error (${response.status})`);
     }
 
     const ct = response.headers.get('content-type') || '';
+    const rawLen = Number(response.headers.get('content-length') || '0');
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Range');
+    res.setHeader('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Range, X-Session-Id');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
 
-    // M3U8 Playlist -> rewrite upstream hlsproxy.php and relative segment URLs to local /video?url=
-    const isPlaylist = ct.includes('mpegurl') || rawUrl.includes('.m3u8');
+    let isPlaylist = ct.includes('mpegurl') || /\.m3u8(\?|#|$)/i.test(rawUrl);
+    let playlistBody = '';
+    if (isPlaylist) {
+      playlistBody = await response.text();
+    } else if (
+      (ct.startsWith('text/plain') || (!ct && rawLen > 0 && rawLen < 512 * 1024)) &&
+      !/\.(ts|m4s|mp4|webm|aac|key)(\?|#|$)/i.test(rawUrl) &&
+      (!rawLen || rawLen < 512 * 1024)
+    ) {
+      const buf = Buffer.from(await response.arrayBuffer());
+      const head = buf.subarray(0, 64).toString('utf8').trimStart();
+      if (head.startsWith('#EXTM3U')) {
+        isPlaylist = true;
+        playlistBody = buf.toString('utf8');
+      } else {
+        res.setHeader('Content-Type', ct || 'video/mp4');
+        res.setHeader('Content-Length', String(buf.length));
+        return res.status(response.status === 206 ? 206 : 200).end(buf);
+      }
+    }
+
     if (isPlaylist) {
       res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
-      let bodyText = await response.text();
-      bodyText = bodyText
-        .replace(/https?:\/\/vidyagram\.studybeepro\.site\/hlsproxy\.php\?/gi, '/video?')
-        .replace(/\/hlsproxy\.php\?/gi, '/video?')
+      res.setHeader('Cache-Control', 'no-store');
+      // Extract signed query params (e.g. token, expires, token_path, hdnts, Policy, Signature, Key-Pair-Id)
+      // from parent playlist URL and forward them onto sub-playlists, keys, and segments.
+      let parentParams: URLSearchParams | null = null;
+      try {
+        parentParams = new URL(rawUrl).searchParams;
+      } catch {}
+
+      const toProxiedUri = (target: string) => {
+        const resolved = new URL(target, rawUrl);
+        if (parentParams) {
+          parentParams.forEach((val, key) => {
+            if (!resolved.searchParams.has(key)) {
+              resolved.searchParams.set(key, val);
+            }
+          });
+        }
+        return `/video?session_id=${encodeURIComponent(session.sessionId)}&url=${encodeURIComponent(resolved.toString())}`;
+      };
+
+      const rewritten = playlistBody
         .split(/\r?\n/)
         .map((line) => {
           const trimmed = line.trim();
-          if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('/video?')) {
-            return line;
+          if (!trimmed) return line;
+          if (trimmed.startsWith('#')) {
+            return line.replace(/URI="([^"]+)"/gi, (_m, uri) => {
+              try {
+                return `URI="${toProxiedUri(uri)}"`;
+              } catch {
+                return `URI="${uri}"`;
+              }
+            });
           }
           try {
-            const absUrl = new URL(trimmed, rawUrl).toString();
-            return `/video?url=${encodeURIComponent(absUrl)}`;
+            return toProxiedUri(trimmed);
           } catch {
             return line;
           }
         })
         .join('\n');
-      return res.send(bodyText);
+      return res.send(rewritten);
     }
 
-    // Binary .ts / .m4s / .mp4 segment
+    const contentRange = response.headers.get('content-range');
+    const contentLength = response.headers.get('content-length');
+    const acceptRanges = response.headers.get('accept-ranges') || 'bytes';
+
     res.setHeader('Content-Type', ct || 'video/mp2t');
-    if (response.headers.get('content-range')) {
-      res.setHeader('Content-Range', response.headers.get('content-range')!);
-      res.status(206);
-    }
+    res.setHeader('Accept-Ranges', acceptRanges);
+    if (contentLength) res.setHeader('Content-Length', contentLength);
+    if (contentRange) res.setHeader('Content-Range', contentRange);
+    res.status(response.status === 206 || contentRange ? 206 : 200);
 
-    const arrayBuffer = await response.arrayBuffer();
-    const buffer = Buffer.from(arrayBuffer);
-    res.setHeader('Content-Length', buffer.length.toString());
-    return res.end(buffer);
+    if (!response.body) return res.end();
+
+    const nodeStream = Readable.fromWeb(response.body as WebReadableStream);
+    res.once('close', () => {
+      if (!nodeStream.destroyed) nodeStream.destroy();
+    });
+    nodeStream.on('error', (streamErr) => {
+      console.warn('Video stream pipe error:', streamErr.message);
+      if (!res.headersSent) res.status(502).end('Stream error');
+      else if (!res.writableEnded) res.end();
+    });
+    nodeStream.pipe(res);
   } catch (err: unknown) {
+    if (clientAbort.signal.aborted) return;
     const error = err as Error;
-    console.error('Error in video proxy:', error.message);
-    res.status(500).send('Stream proxy failure');
+    if (!res.headersSent) res.status(502).send(error.message || 'Stream proxy failure');
+    else if (!res.writableEnded) res.end();
+  } finally {
+    res.off('close', onResClose);
   }
 });
 
-// API: MPD DASH stream proxy
-app.get('/mpd', async (req: Request, res: Response) => {
-  const rawUrl = req.query.url as string;
-  if (!rawUrl) return res.status(400).send('Missing url');
-
+// API: Proxy thumbnails
+app.get('/api/img_proxy', async (req: Request, res: Response) => {
+  const rawUrl = String(req.query.url || '').trim();
+  if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
+    return res.status(400).send('Invalid url');
+  }
   try {
-    const upstreamUrl = `${UPSTREAM_BASE}/mpd?url=${encodeURIComponent(rawUrl)}`;
-    const response = await fetch(upstreamUrl, { headers: UPSTREAM_HEADERS });
-
-    if (!response.ok) return res.status(response.status).send('MPD error');
-
-    const ct = response.headers.get('content-type') || 'application/dash+xml';
+    const response = await fetchWithTimeout(rawUrl, {
+      headers: { 'User-Agent': UPSTREAM_HEADERS['User-Agent'], Accept: 'image/*,*/*;q=0.8' }
+    }, 10000);
+    if (!response.ok) return res.status(response.status).send('Image fetch failed');
+    const ct = response.headers.get('content-type') || 'image/jpeg';
+    if (!ct.startsWith('image/')) return res.status(404).send('Not an image');
     res.setHeader('Content-Type', ct);
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    const buf = Buffer.from(await response.arrayBuffer());
-    res.end(buf);
-  } catch (err: unknown) {
-    const error = err as Error;
-    console.error('Error in mpd proxy:', error.message);
-    res.status(500).send('MPD failure');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    return res.end(Buffer.from(await response.arrayBuffer()));
+  } catch {
+    return res.status(502).send('Image proxy failure');
   }
 });
 
 async function startServer() {
   const isDev = process.env.NODE_ENV !== 'production';
-
   if (isDev) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -2726,7 +2044,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`L2R STUDY server running at http://0.0.0.0:${PORT}`);
+    console.log(`L2R STUDY server running at http://0.0.0.0:${PORT} (Vidyagram: ${VIDYAGRAM_SITE_URL} -> ${VIDYAGRAM_API_BASE})`);
   });
 }
 

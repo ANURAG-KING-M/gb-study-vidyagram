@@ -28,6 +28,7 @@ interface CourseViewProps {
   onBackToHome: () => void;
   onPlayVideo: (videoItem: ContentItem, playlist: ContentItem[]) => void;
   onOpenPdf: (pdfUrl: string, title: string) => void;
+  onSessionExpired?: (reason?: string) => void;
 }
 
 type CourseTab = 'live' | 'content' | 'test';
@@ -38,7 +39,8 @@ export const CourseView: React.FC<CourseViewProps> = ({
   sessionId,
   onBackToHome,
   onPlayVideo,
-  onOpenPdf
+  onOpenPdf,
+  onSessionExpired
 }) => {
   const [activeTab, setActiveTab] = useState<CourseTab>('content');
   const [navigationStack, setNavigationStack] = useState<BreadcrumbItem[]>([
@@ -71,8 +73,19 @@ export const CourseView: React.FC<CourseViewProps> = ({
       if (sessionId) headers['X-Session-Id'] = sessionId;
 
       const res = await fetch(`/api/folder_contents?${params.toString()}`, { headers });
-      if (!res.ok) throw new Error('Failed to load course contents');
-      const json = await res.json();
+      const json = await res.json().catch(() => ({}));
+      if (res.status === 401 || json?.sessionExpired) {
+        onSessionExpired?.(json?.error || json?.msg || 'Session has been terminated. Please login again.');
+        return;
+      }
+      if (!res.ok) {
+        const msg =
+          res.status === 503
+            ? json?.error || 'Vidyagram server returned 503 (Service Temporarily Unavailable). Please try again in a moment.'
+            : json?.error || json?.message || `Failed to load course contents (${res.status})`;
+        setError(msg);
+        return;
+      }
 
       if (json.status === 200 && Array.isArray(json.data)) {
         setItems(json.data);
@@ -83,12 +96,12 @@ export const CourseView: React.FC<CourseViewProps> = ({
       }
     } catch (err: unknown) {
       const e = err as Error;
-      console.error('Fetch contents error:', e);
+      console.warn('Fetch contents warning:', e?.message || e);
       setError(e.message || 'Unable to load contents');
     } finally {
       setLoading(false);
     }
-  }, [batch.id, currentFolder.id, userId, sessionId]);
+  }, [batch.id, currentFolder.id, userId, sessionId, onSessionExpired]);
 
   const fetchExtras = useCallback(async () => {
     setExtrasLoading(true);
@@ -98,6 +111,11 @@ export const CourseView: React.FC<CourseViewProps> = ({
       const headers: Record<string, string> = {};
       if (sessionId) headers['X-Session-Id'] = sessionId;
       const res = await fetch(`/api/course_extras?${params.toString()}`, { headers });
+      if (res.status === 401) {
+        const errJson = await res.json().catch(() => ({}));
+        onSessionExpired?.(errJson?.error || 'Session has been terminated. Please login again.');
+        return;
+      }
       if (res.ok) {
         const data = (await res.json()) as CourseExtrasResponse;
         setExtras(data);
@@ -107,7 +125,7 @@ export const CourseView: React.FC<CourseViewProps> = ({
     } finally {
       setExtrasLoading(false);
     }
-  }, [batch.id, userId, sessionId]);
+  }, [batch.id, userId, sessionId, onSessionExpired]);
 
   useEffect(() => {
     setNavigationStack([{ id: '-1', title: batch.title }]);
