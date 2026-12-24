@@ -13,7 +13,7 @@ import {
   EyeOff,
   Server
 } from 'lucide-react';
-import type { AuthStatusResponse, UserSession } from '../types.ts';
+import type { AuthStatusResponse, Batch, UserSession } from '../types.ts';
 import { APP_ICON } from '../utils/helpers.ts';
 
 interface LoginModalProps {
@@ -25,6 +25,7 @@ interface LoginModalProps {
   onLoginSuccess: (payload: {
     session: UserSession;
     enrolledIds: string[];
+    batches?: Batch[];
   }) => void;
   onSyncNow: () => Promise<void>;
   onLogout: () => Promise<void>;
@@ -136,7 +137,10 @@ export const LoginModal: React.FC<LoginModalProps> = ({
 
       onLoginSuccess({
         session: data.session,
-        enrolledIds: Array.isArray(data.enrolledIds) ? data.enrolledIds : []
+        enrolledIds: Array.isArray(data.enrolledIds) ? data.enrolledIds : [],
+        batches: Array.isArray((data as { batches?: Batch[] }).batches)
+          ? (data as { batches?: Batch[] }).batches
+          : undefined
       });
       setStatus({ type: 'success', msg: 'Logged in! Loading your batches...' });
       if (!required) {
@@ -200,7 +204,10 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       setOtp('');
       onLoginSuccess({
         session: data.session,
-        enrolledIds: Array.isArray(data.enrolledIds) ? data.enrolledIds : []
+        enrolledIds: Array.isArray(data.enrolledIds) ? data.enrolledIds : [],
+        batches: Array.isArray((data as { batches?: Batch[] }).batches)
+          ? (data as { batches?: Batch[] }).batches
+          : undefined
       });
       setStatus({ type: 'success', msg: 'Logged in! Loading your batches...' });
       if (!required) {

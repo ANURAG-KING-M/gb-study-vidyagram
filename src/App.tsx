@@ -56,6 +56,28 @@ function persistCatalogCache(list: Batch[]): void {
   } catch {}
 }
 
+function mergeBatches(primary: Batch[] = [], secondary: Batch[] = []): Batch[] {
+  const seen = new Set<string>();
+  const out: Batch[] = [];
+  for (const list of [primary, secondary]) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      if (!item || item.id === undefined || item.id === null) continue;
+      const key = String(item.id).trim();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        id: item.id,
+        title: String(item.title || 'Batch'),
+        thumbnail: String(item.thumbnail || ''),
+        category: String(item.category || 'All'),
+        tag: String(item.tag || 'BATCH')
+      });
+    }
+  }
+  return out;
+}
+
 function mergeUniqueStrings(...groups: Array<string[] | undefined>): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -164,14 +186,10 @@ export default function App() {
       }
 
       const list: Batch[] = Array.isArray(data?.new) ? data.new : [];
-      setBatches(list);
-      if (list.length > 0) {
-        persistCatalogCache(list);
-      } else {
-        const cached = loadCachedCatalog();
-        if (cached.length > 0) {
-          setBatches(cached);
-        }
+      const merged = mergeBatches(list, loadCachedCatalog());
+      setBatches(merged);
+      if (merged.length > 0) {
+        persistCatalogCache(merged);
       }
     } catch (err: unknown) {
       const e = err as Error;
@@ -208,12 +226,17 @@ export default function App() {
           const sessData = (await sessRes.json()) as {
             session?: UserSession;
             enrolledIds?: string[];
+            batches?: Batch[];
           };
           if (sessData.session) {
             setSession(sessData.session);
-            const cachedCatalog = loadCachedCatalog();
-            if (cachedCatalog.length > 0) {
-              setBatches(cachedCatalog);
+            const mergedCatalog = mergeBatches(
+              Array.isArray(sessData.batches) ? sessData.batches : [],
+              loadCachedCatalog()
+            );
+            if (mergedCatalog.length > 0) {
+              setBatches(mergedCatalog);
+              persistCatalogCache(mergedCatalog);
             }
             if (Array.isArray(sessData.enrolledIds)) {
               const cleaned = mergeUniqueStrings(sessData.enrolledIds);
@@ -310,12 +333,20 @@ export default function App() {
   const handleLoginSuccess = (payload: {
     session: UserSession;
     enrolledIds: string[];
+    batches?: Batch[];
   }) => {
     // Clear previous account's UI/filter state while keeping the shared catalog visible
     setActiveVideo(null);
     setActivePdf(null);
     setActiveBatch(null);
-    setBatches(loadCachedCatalog());
+    const mergedCatalog = mergeBatches(
+      Array.isArray(payload.batches) ? payload.batches : [],
+      loadCachedCatalog()
+    );
+    setBatches(mergedCatalog);
+    if (mergedCatalog.length > 0) {
+      persistCatalogCache(mergedCatalog);
+    }
     setBatchesError(null);
     setCurrentTab('new');
     setSelectedCategory('All');

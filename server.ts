@@ -482,10 +482,56 @@ function upsertBatchCatalog(batches: NormalizedBatch[]): boolean {
   return changed;
 }
 
+function getGlobalCatalogIds(): string[] {
+  const ids = new Set<string>();
+  for (const id of Object.keys(userStore.batchCatalog)) {
+    const clean = String(id || '').trim();
+    if (clean) ids.add(clean);
+  }
+  for (const id of Object.keys(userStore.batchVideos)) {
+    const clean = String(id || '').trim();
+    if (clean) ids.add(clean);
+  }
+  return Array.from(ids);
+}
+
+// Automatically enroll an authenticated user into all batches in the global catalog
+// (and optionally an additional batch ID they just opened).
+function enrollUserInGlobalCatalog(userId: string, extraBatchId?: string): string[] {
+  const cleanUserId = String(userId || '').trim();
+  const catalogIds = getGlobalCatalogIds();
+  if (extraBatchId) {
+    const cleanExtra = String(extraBatchId || '').trim();
+    if (cleanExtra && !catalogIds.includes(cleanExtra)) {
+      catalogIds.push(cleanExtra);
+    }
+  }
+  if (!cleanUserId || catalogIds.length === 0) return catalogIds;
+
+  let changed = false;
+  const prevBatchIds = Array.isArray(userStore.userBatches[cleanUserId]) ? userStore.userBatches[cleanUserId] : [];
+  const mergedSet = new Set<string>(prevBatchIds);
+  for (const bId of catalogIds) {
+    if (!mergedSet.has(bId)) {
+      mergedSet.add(bId);
+      changed = true;
+    }
+    const members = Array.isArray(userStore.batchUsers[bId]) ? userStore.batchUsers[bId] : [];
+    if (!members.includes(cleanUserId)) {
+      userStore.batchUsers[bId] = [...members, cleanUserId];
+      changed = true;
+    }
+  }
+  if (changed) {
+    userStore.userBatches[cleanUserId] = Array.from(mergedSet);
+    scheduleUserStoreSave();
+  }
+  return Array.from(mergedSet);
+}
+
 // Permanent & additive Batch <-> User sync:
-// Once a batch is added for a user ID, it stays permanently mapped to that user ID
-// (even if upstream temporarily returns empty/partial data or the user logs in on another device).
-// It NEVER exposes that batch to a different user ID that is not added to it.
+// Every batch imported by any user is stored in the shared global catalog and
+// automatically available to all authenticated users.
 function syncUserBatchEnrollments(userId: string, batches: NormalizedBatch[] | string[]) {
   const cleanUserId = String(userId || '').trim();
   if (!cleanUserId) return;
@@ -498,14 +544,15 @@ function syncUserBatchEnrollments(userId: string, batches: NormalizedBatch[] | s
     : (batches as string[]).map((id) => String(id || '').trim())
   ).filter(Boolean);
 
-  if (incomingIds.length === 0) {
+  const allIds = Array.from(new Set([...incomingIds, ...getGlobalCatalogIds()]));
+  if (allIds.length === 0) {
     if (changed) saveUserStore();
     return;
   }
 
   const prevBatchIds = Array.isArray(userStore.userBatches[cleanUserId]) ? userStore.userBatches[cleanUserId] : [];
   const mergedSet = new Set<string>(prevBatchIds);
-  for (const bId of incomingIds) {
+  for (const bId of allIds) {
     if (!mergedSet.has(bId)) {
       mergedSet.add(bId);
       changed = true;
@@ -567,6 +614,7 @@ function isUserEnrolledInBatchLocal(userId: string, batchId: string): boolean {
   const u = String(userId || '').trim();
   const b = String(batchId || '').trim();
   if (!u || !b) return false;
+  if (isBatchInGlobalCatalog(b)) return true;
   const fromUser = userStore.userBatches[u];
   if (Array.isArray(fromUser) && fromUser.includes(b)) return true;
   const fromBatch = userStore.batchUsers[b];
@@ -660,19 +708,27 @@ function findBatchIdForPdf(rawUrl: string, _userId: string): string {
   return '';
 }
 
+// Return active server-side sessions to resolve upstream global catalog content when a user's own
+// upstream token lacks access. Prioritizes users known to own the batch, then any other active session.
+// Upstream tokens are NEVER exposed to clients.
 function findActiveBatchMemberSessions(batchId: string, excludeSessionId: string): SessionRecord[] {
   const memberIds = new Set(userStore.batchUsers[String(batchId || '').trim()] || []);
-  if (memberIds.size === 0) return [];
-  const out: SessionRecord[] = [];
+  const primary: SessionRecord[] = [];
+  const fallback: SessionRecord[] = [];
   for (const sess of Object.values(userStore.sessions)) {
-    if (!sess || sess.sessionId === excludeSessionId || isSessionExpired(sess)) continue;
-    if (memberIds.has(sess.userId) && sess.token) {
-      out.push(sess);
+    if (!sess || sess.sessionId === excludeSessionId || isSessionExpired(sess) || !sess.token) continue;
+    if (memberIds.has(sess.userId)) {
+      primary.push(sess);
+    } else {
+      fallback.push(sess);
     }
   }
-  return out;
+  return [...primary, ...fallback];
 }
 
+// Global access check for authenticated users:
+// Every authenticated user is automatically enrolled in the global catalog and can access any batch
+// without per-user 403 ownership blocks. (401 auth checks are still strictly enforced on every route.)
 async function verifyBatchAccess(
   session: SessionRecord,
   batchId: string
@@ -682,52 +738,8 @@ async function verifyBatchAccess(
     return { allowed: false, status: 400, error: 'batch_id (course_id) is required.' };
   }
 
-  // Any authenticated user can access batches in the shared global catalog or their own enrolled list
-  if (isBatchInGlobalCatalog(cleanBatchId) || isUserEnrolledInBatchLocal(session.userId, cleanBatchId)) {
-    return { allowed: true };
-  }
-
-  // Refresh upstream batches and merge into the global catalog before returning 403
-  try {
-    const upstream = await fetchVidyagramWith401Retry(
-      session,
-      `${VIDYAGRAM_API_BASE}/courses/my-courses`,
-      (headers) => ({
-        method: 'POST',
-        headers: { ...headers, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userId: session.userId })
-      }),
-      { timeoutMs: 10000, maxRetries: 1, label: 'vidyagram/verify_batch_access', logTextBody: false }
-    );
-    const json = await upstream.json().catch(() => null);
-    if (isUpstreamUnauthorized(upstream.status, json as { state?: unknown; msg?: string; message?: string } | null)) {
-      invalidateSession(session);
-      return {
-        allowed: false,
-        status: 401,
-        sessionExpired: true,
-        error: 'Session has been terminated. Please login again.'
-      };
-    }
-    if (upstream.ok && json) {
-      const batches = extractMyCourses(json);
-      syncUserBatchEnrollments(session.userId, batches);
-      const mergedBatches = getGlobalBatches(batches);
-      myCoursesCache.set(session.sessionId, { batches: mergedBatches, fetchedAt: Date.now() });
-    }
-  } catch {
-    // If upstream is temporarily unreachable, fall through to catalog check below
-  }
-
-  if (isBatchInGlobalCatalog(cleanBatchId) || isUserEnrolledInBatchLocal(session.userId, cleanBatchId)) {
-    return { allowed: true };
-  }
-
-  return {
-    allowed: false,
-    status: 403,
-    error: 'This batch is not available in the catalog.'
-  };
+  enrollUserInGlobalCatalog(session.userId, cleanBatchId);
+  return { allowed: true };
 }
 
 pruneExpiredSessions();
@@ -1234,12 +1246,16 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
       });
     }
 
+    enrollUserInGlobalCatalog(session.userId);
+    const globalBatches = getGlobalBatches();
+
     setSessionCookies(res, session);
 
     return res.json({
       success: true,
       session: serializePublicSession(session),
-      enrolledIds: session.enrolledIds
+      enrolledIds: session.enrolledIds,
+      batches: globalBatches
     });
   } catch (err: unknown) {
     const error = err as Error;
@@ -1307,12 +1323,16 @@ app.post('/api/auth/verify_otp', async (req: Request, res: Response) => {
       return res.status(502).json({ success: false, msg: 'OTP verified but no auth token was returned.' });
     }
 
+    enrollUserInGlobalCatalog(session.userId);
+    const globalBatches = getGlobalBatches();
+
     setSessionCookies(res, session);
 
     return res.json({
       success: true,
       session: serializePublicSession(session),
-      enrolledIds: session.enrolledIds
+      enrolledIds: session.enrolledIds,
+      batches: globalBatches
     });
   } catch (err: unknown) {
     const error = err as Error;
@@ -1390,14 +1410,19 @@ app.get('/api/auth/session', async (req: Request, res: Response) => {
     // Transient network error — keep this device's persistent session alive
   }
 
+  enrollUserInGlobalCatalog(session.userId);
   session.lastActiveAt = new Date().toISOString();
   saveUserStore();
+
+  const cachedGlobal = myCoursesCache.get(session.sessionId)?.batches || [];
+  const globalBatches = getGlobalBatches(cachedGlobal);
 
   return res.json({
     success: true,
     authenticated: true,
     session: serializePublicSession(session),
-    enrolledIds: userStore.enrolledByUser[session.userId] || session.enrolledIds || []
+    enrolledIds: userStore.enrolledByUser[session.userId] || session.enrolledIds || [],
+    batches: globalBatches
   });
 });
 
@@ -2087,10 +2112,10 @@ app.get(['/api/folder_contents', '/get/folder_contentsv3'], async (req: Request,
           return res.json({ status: 200, message: 'Success', data: mappedVideos, path: [] });
         }
       }
-      if (stateNum === 404) {
+      if (stateNum === 404 || stateNum === 403) {
         return res.json({ status: 200, message: 'Success', data: [], path: pathArray });
       }
-      return res.status(stateNum === 403 ? 403 : 502).json({
+      return res.status(502).json({
         status: stateNum,
         error: json?.msg || `Vidyagram returned status ${stateNum}`
       });
@@ -2592,10 +2617,13 @@ app.get(['/api/video_details', '/get/fetchVideoDetailsById'], async (req: Reques
           error: `Vidyagram playback server returned status ${upstream.status}.`
         });
       }
-      const errStatus = upstream.status === 403 ? 403 : upstream.status === 404 ? 404 : 502;
+      const errStatus = upstream.status === 404 ? 404 : 502;
       return res.status(errStatus).json({
         success: false,
-        error: j.msg || j.message || `Vidyagram returned status ${j.state || upstream.status}`
+        error:
+          upstream.status === 403
+            ? j.msg || j.message || 'Upstream video server denied playback for the currently active sessions. Please try again shortly.'
+            : j.msg || j.message || `Vidyagram returned status ${j.state || upstream.status}`
       });
     }
 
