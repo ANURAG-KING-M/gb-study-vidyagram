@@ -9,11 +9,14 @@ export interface Batch {
 
 export interface UserSession {
   sessionId: string;
+  deviceId?: string;
   userId: string;
   loginId: string;
   mobile?: string;
   firstName?: string;
   syncedAt?: string;
+  expiresAt?: string;
+  rememberMe?: boolean;
 }
 
 export interface AuthStatusResponse {

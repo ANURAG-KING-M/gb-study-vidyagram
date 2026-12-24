@@ -19,6 +19,7 @@ import {
 interface PdfViewerModalProps {
   pdfUrl: string;
   pdfTitle: string;
+  batchId?: string | number;
   sessionId?: string;
   onClose: () => void;
   onSessionExpired?: (reason?: string) => void;
@@ -34,6 +35,7 @@ declare global {
 export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
   pdfUrl,
   pdfTitle,
+  batchId,
   sessionId,
   onClose,
   onSessionExpired
@@ -55,8 +57,8 @@ export const PdfViewerModal: React.FC<PdfViewerModalProps> = ({
 
   // Proxied URL for fetching binary data and for downloading
   const proxiedUrl = `/api/pdf_proxy?url=${encodeURIComponent(pdfUrl)}${
-    sessionId ? `&session_id=${encodeURIComponent(sessionId)}` : ''
-  }`;
+    batchId ? `&batch_id=${encodeURIComponent(String(batchId))}` : ''
+  }${sessionId ? `&session_id=${encodeURIComponent(sessionId)}` : ''}`;
 
   // Load PDF via pdfjsLib
   useEffect(() => {

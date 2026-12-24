@@ -15,8 +15,46 @@ import { AboutModal } from './components/AboutModal.tsx';
 import { LoginModal } from './components/LoginModal.tsx';
 import type { Batch, ContentItem, UserSession } from './types.ts';
 
-const ENROLLED_STORAGE_KEY = 'l2rstudy_enrolled';
-const SESSION_STORAGE_KEY = 'l2rstudy_session';
+const LEGACY_ENROLLED_STORAGE_KEY = 'l2rstudy_enrolled';
+const CATALOG_CACHE_KEY = 'l2rstudy_global_batch_catalog';
+
+function getEnrolledStorageKey(userId: string): string {
+  return `l2rstudy_enrolled_${String(userId || '').trim()}`;
+}
+
+function loadCachedCatalog(): Batch[] {
+  try {
+    const raw = localStorage.getItem(CATALOG_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item): item is Batch => Boolean(item && item.id !== undefined && item.id !== null))
+      .map((item) => ({
+        id: item.id,
+        title: String(item.title || 'Batch'),
+        thumbnail: String(item.thumbnail || ''),
+        category: String(item.category || 'All'),
+        tag: String(item.tag || 'BATCH')
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function persistCatalogCache(list: Batch[]): void {
+  try {
+    // Store only non-sensitive shared catalog metadata (never auth tokens or credentials)
+    const sanitized = list.map((item) => ({
+      id: item.id,
+      title: String(item.title || 'Batch'),
+      thumbnail: String(item.thumbnail || ''),
+      category: String(item.category || 'All'),
+      tag: String(item.tag || 'BATCH')
+    }));
+    localStorage.setItem(CATALOG_CACHE_KEY, JSON.stringify(sanitized));
+  } catch {}
+}
 
 function mergeUniqueStrings(...groups: Array<string[] | undefined>): string[] {
   const seen = new Set<string>();
@@ -42,30 +80,10 @@ export default function App() {
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
   const [searchQuery, setSearchQuery] = useState<string>('');
 
-  const [enrolledIds, setEnrolledIds] = useState<string[]>(() => {
-    try {
-      const saved = localStorage.getItem(ENROLLED_STORAGE_KEY);
-      return saved ? mergeUniqueStrings(JSON.parse(saved).map(String)) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [enrolledIds, setEnrolledIds] = useState<string[]>([]);
 
-  const [session, setSession] = useState<UserSession | null>(() => {
-    try {
-      const saved = localStorage.getItem(SESSION_STORAGE_KEY);
-      return saved ? (JSON.parse(saved) as UserSession) : null;
-    } catch {
-      return null;
-    }
-  });
-  const [restoringSession, setRestoringSession] = useState<boolean>(() => {
-    try {
-      return Boolean(localStorage.getItem(SESSION_STORAGE_KEY));
-    } catch {
-      return false;
-    }
-  });
+  const [session, setSession] = useState<UserSession | null>(null);
+  const [restoringSession, setRestoringSession] = useState<boolean>(true);
 
   const [activeBatch, setActiveBatch] = useState<Batch | null>(null);
   const [activeVideo, setActiveVideo] = useState<{
@@ -85,12 +103,17 @@ export default function App() {
     setShowLoginModal(false);
     setBatches([]);
     setBatchesError(null);
+    setEnrolledIds([]);
+    setCurrentTab('new');
+    setSelectedCategory('All');
+    setSearchQuery('');
     setSession(null);
     setSessionNotice(
       reason || 'Your Vidyagram session was terminated or expired. Please sign in again.'
     );
     try {
-      localStorage.removeItem(SESSION_STORAGE_KEY);
+      localStorage.removeItem('l2rstudy_session');
+      localStorage.removeItem(LEGACY_ENROLLED_STORAGE_KEY);
       const url = new URL(window.location.href);
       url.searchParams.delete('id');
       url.searchParams.delete('courseId');
@@ -98,9 +121,10 @@ export default function App() {
     } catch {}
   }, []);
 
-  const persistEnrolledLocal = (ids: string[]) => {
+  const persistEnrolledLocal = (userId: string, ids: string[]) => {
+    if (!userId) return;
     try {
-      localStorage.setItem(ENROLLED_STORAGE_KEY, JSON.stringify(ids));
+      localStorage.setItem(getEnrolledStorageKey(userId), JSON.stringify(ids));
     } catch {}
   };
 
@@ -116,6 +140,7 @@ export default function App() {
     try {
       const res = await fetch('/api/batches', {
         cache: 'no-store',
+        credentials: 'same-origin',
         headers: { 'X-Session-Id': activeSession.sessionId }
       });
       const data = await res.json().catch(() => ({}));
@@ -140,44 +165,44 @@ export default function App() {
 
       const list: Batch[] = Array.isArray(data?.new) ? data.new : [];
       setBatches(list);
+      if (list.length > 0) {
+        persistCatalogCache(list);
+      } else {
+        const cached = loadCachedCatalog();
+        if (cached.length > 0) {
+          setBatches(cached);
+        }
+      }
     } catch (err: unknown) {
       const e = err as Error;
-      setBatchesError(e.message || 'Network error while fetching your Vidyagram batches.');
+      const cached = loadCachedCatalog();
+      if (cached.length > 0) {
+        setBatches(cached);
+      }
+      setBatchesError(e.message || 'Network error while fetching batches.');
     } finally {
       setLoadingBatches(false);
     }
   }, [handleSessionExpired]);
 
-  // Keep user logged in across reloads until explicit logout
+  // Check this device's 30-day HttpOnly session token on app startup
   useEffect(() => {
     let cancelled = false;
 
     async function init() {
-      // Clear any legacy catalog cache
+      // Remove any legacy shared token/enrolled/catalog cache from localStorage
       try {
         localStorage.removeItem('l2rstudy_catalog_cache');
+        localStorage.removeItem('l2rstudy_session');
+        localStorage.removeItem(LEGACY_ENROLLED_STORAGE_KEY);
       } catch {}
 
-      const currentSess = session;
-      if (!currentSess?.sessionId) {
-        if (!cancelled) {
-          setSession(null);
-          setRestoringSession(false);
-          try {
-            localStorage.removeItem(SESSION_STORAGE_KEY);
-          } catch {}
-        }
-        return;
-      }
-
       try {
-        const sessRes = await fetch(
-          `/api/auth/session?session_id=${encodeURIComponent(currentSess.sessionId)}`,
-          {
-            cache: 'no-store',
-            headers: { 'X-Session-Id': currentSess.sessionId }
-          }
-        );
+        const sessRes = await fetch('/api/auth/session', {
+          cache: 'no-store',
+          credentials: 'same-origin',
+          headers: { 'X-Requested-With': 'XMLHttpRequest' }
+        });
 
         if (!cancelled && sessRes.ok) {
           const sessData = (await sessRes.json()) as {
@@ -186,12 +211,14 @@ export default function App() {
           };
           if (sessData.session) {
             setSession(sessData.session);
-            try {
-              localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(sessData.session));
-            } catch {}
+            const cachedCatalog = loadCachedCatalog();
+            if (cachedCatalog.length > 0) {
+              setBatches(cachedCatalog);
+            }
             if (Array.isArray(sessData.enrolledIds)) {
-              setEnrolledIds(sessData.enrolledIds);
-              persistEnrolledLocal(sessData.enrolledIds);
+              const cleaned = mergeUniqueStrings(sessData.enrolledIds);
+              setEnrolledIds(cleaned);
+              persistEnrolledLocal(sessData.session.userId, cleaned);
             }
             setRestoringSession(false);
             await fetchAccountBatches(sessData.session);
@@ -200,15 +227,25 @@ export default function App() {
         }
 
         if (!cancelled && sessRes.status === 401) {
-          const errJson = (await sessRes.json().catch(() => null)) as { msg?: string; error?: string } | null;
-          handleSessionExpired(errJson?.msg || errJson?.error);
+          const errJson = (await sessRes.json().catch(() => null)) as {
+            reason?: string;
+            msg?: string;
+            error?: string;
+          } | null;
+          setSession(null);
+          setEnrolledIds([]);
+          // Show expiry notice only when an existing saved token expired or became invalid
+          if (errJson?.reason === 'expired' || errJson?.reason === 'invalid') {
+            setSessionNotice(
+              errJson.msg || errJson.error || 'Your saved login session expired. Please sign in again.'
+            );
+          } else {
+            setSessionNotice(null);
+          }
         }
       } catch {
-        // Network error — keep existing session in memory and retry batches
-        if (!cancelled && currentSess) {
-          setRestoringSession(false);
-          await fetchAccountBatches(currentSess);
-          return;
+        if (!cancelled) {
+          setSessionNotice('Could not reach the server to verify your saved login. Please try again.');
         }
       }
 
@@ -221,8 +258,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [fetchAccountBatches]);
 
   // Sync URL search params with active batch
   useEffect(() => {
@@ -247,13 +283,17 @@ export default function App() {
       const next = prev.includes(idStr)
         ? prev.filter((id) => id !== idStr)
         : [...prev, idStr];
-      persistEnrolledLocal(next);
+      if (session?.userId) {
+        persistEnrolledLocal(session.userId, next);
+      }
 
       if (session?.sessionId) {
         fetch('/api/user/sync', {
           method: 'POST',
+          credentials: 'same-origin',
           headers: {
             'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
             'X-Session-Id': session.sessionId
           },
           body: JSON.stringify({
@@ -271,15 +311,28 @@ export default function App() {
     session: UserSession;
     enrolledIds: string[];
   }) => {
+    // Clear previous account's UI/filter state while keeping the shared catalog visible
+    setActiveVideo(null);
+    setActivePdf(null);
+    setActiveBatch(null);
+    setBatches(loadCachedCatalog());
+    setBatchesError(null);
+    setCurrentTab('new');
+    setSelectedCategory('All');
+    setSearchQuery('');
     setSessionNotice(null);
     setSession(payload.session);
+
     try {
-      localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(payload.session));
+      const url = new URL(window.location.href);
+      url.searchParams.delete('id');
+      url.searchParams.delete('courseId');
+      window.history.replaceState({}, '', url.toString());
     } catch {}
 
     const nextEnrolled = mergeUniqueStrings(payload.enrolledIds);
     setEnrolledIds(nextEnrolled);
-    persistEnrolledLocal(nextEnrolled);
+    persistEnrolledLocal(payload.session.userId, nextEnrolled);
 
     void fetchAccountBatches(payload.session);
   };
@@ -297,8 +350,10 @@ export default function App() {
       try {
         await fetch('/api/auth/logout', {
           method: 'POST',
+          credentials: 'same-origin',
           headers: {
             'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
             'X-Session-Id': session.sessionId
           },
           body: JSON.stringify({ sessionId: session.sessionId })
@@ -311,10 +366,15 @@ export default function App() {
     setShowLoginModal(false);
     setBatches([]);
     setBatchesError(null);
+    setEnrolledIds([]);
+    setCurrentTab('new');
+    setSelectedCategory('All');
+    setSearchQuery('');
     setSessionNotice(null);
     setSession(null);
     try {
-      localStorage.removeItem(SESSION_STORAGE_KEY);
+      localStorage.removeItem('l2rstudy_session');
+      localStorage.removeItem(LEGACY_ENROLLED_STORAGE_KEY);
       const url = new URL(window.location.href);
       url.searchParams.delete('id');
       url.searchParams.delete('courseId');
@@ -604,7 +664,7 @@ export default function App() {
       {activeVideo && activeBatch && (
         <VideoPlayerModal
           key={`${activeBatch.id}_${activeVideo.item.id}`}
-          courseId={activeVideo.item.course_id || activeBatch.id}
+          courseId={activeBatch.id}
           videoId={activeVideo.item.id}
           userId={session.userId}
           sessionId={session.sessionId}
@@ -625,6 +685,7 @@ export default function App() {
           key={activePdf.url}
           pdfUrl={activePdf.url}
           pdfTitle={activePdf.title}
+          batchId={activeBatch?.id}
           sessionId={session.sessionId}
           onClose={() => setActivePdf(null)}
           onSessionExpired={handleSessionExpired}

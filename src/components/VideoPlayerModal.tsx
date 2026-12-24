@@ -110,6 +110,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       try {
         const q = new URLSearchParams({
           course_id: String(courseId),
+          batch_id: String(courseId),
           video_id: String(videoId)
         });
         if (userId) q.set('user_id', userId);
@@ -192,9 +193,10 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       /\.m3u8(\?|#|$)/i.test(selectedQualityUrl) ||
       selectedQualityUrl.includes('hlsproxy.php');
     const sessionParam = sessionId ? `session_id=${encodeURIComponent(sessionId)}&` : '';
+    const batchParam = courseId ? `batch_id=${encodeURIComponent(String(courseId))}&` : '';
     const streamSrc = alreadyProxied
       ? selectedQualityUrl
-      : `/video?${sessionParam}url=${encodeURIComponent(selectedQualityUrl)}`;
+      : `/video?${sessionParam}${batchParam}url=${encodeURIComponent(selectedQualityUrl)}`;
 
     let networkRetries = 0;
     let tokenRefreshes = 0;
@@ -258,6 +260,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             const resumeTime = video.currentTime || 0;
             const q = new URLSearchParams({
               course_id: String(courseId),
+              batch_id: String(courseId),
               video_id: String(videoId),
               force: '1'
             });

@@ -45,6 +45,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
   const [loginId, setLoginId] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [rememberMe, setRememberMe] = useState(true);
   const [preAuthToken, setPreAuthToken] = useState<string | null>(null);
   const [otp, setOtp] = useState('');
   const [loggingIn, setLoggingIn] = useState(false);
@@ -82,10 +83,15 @@ export const LoginModal: React.FC<LoginModalProps> = ({
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest'
+        },
         body: JSON.stringify({
           loginId: trimmedId,
-          password
+          password,
+          rememberMe
         })
       });
 
@@ -157,11 +163,16 @@ export const LoginModal: React.FC<LoginModalProps> = ({
     try {
       const res = await fetch('/api/auth/verify_otp', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest'
+        },
         body: JSON.stringify({
           otp: cleanedOtp,
           preAuthToken,
-          loginId: loginId.trim()
+          loginId: loginId.trim(),
+          rememberMe
         })
       });
 
@@ -274,7 +285,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         </h2>
         <p className="text-xs text-zinc-400 mt-1">
           {session
-            ? 'You stay logged in until you click Logout. Only your account batches are shown.'
+            ? 'This device stays logged in independently until it expires or you click Logout.'
             : preAuthToken
             ? 'Your account requires a one-time verification code to finish signing in.'
             : 'Enter your Vidyagram ID (mobile or email) and password to unlock your own batches and lectures.'}
@@ -325,6 +336,24 @@ export const LoginModal: React.FC<LoginModalProps> = ({
               <span className="text-zinc-400">Saved Batches</span>
               <span className="text-emerald-400 font-semibold">{enrolledCount}</span>
             </div>
+            <div className="flex items-center justify-between">
+              <span className="text-zinc-400">Session</span>
+              <span className="text-zinc-200 font-medium">
+                {session.rememberMe ? 'Remember Me (30 days)' : 'This session (24h)'}
+              </span>
+            </div>
+            {session.expiresAt && (
+              <div className="flex items-center justify-between">
+                <span className="text-zinc-400">Valid Until</span>
+                <span className="text-zinc-300">
+                  {new Date(session.expiresAt).toLocaleDateString(undefined, {
+                    day: 'numeric',
+                    month: 'short',
+                    year: 'numeric'
+                  })}
+                </span>
+              </div>
+            )}
           </div>
 
           <div className="flex flex-col sm:flex-row gap-2.5">
@@ -432,6 +461,16 @@ export const LoginModal: React.FC<LoginModalProps> = ({
               </button>
             </div>
           </div>
+
+          <label className="flex items-center gap-2.5 cursor-pointer select-none text-xs text-zinc-300">
+            <input
+              type="checkbox"
+              checked={rememberMe}
+              onChange={(e) => setRememberMe(e.target.checked)}
+              className="w-4 h-4 rounded border-white/20 bg-[#131620] text-blue-500 focus:ring-0 focus:ring-offset-0 accent-blue-500"
+            />
+            <span>Remember me on this device (30 days)</span>
+          </label>
 
           <button
             type="submit"
